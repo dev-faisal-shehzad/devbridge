@@ -20,6 +20,53 @@ describe('createServer', () => {
     expect(res.status).not.toBe(404)
   })
 
+  it('reports no plan-usage reading at /api/limits before any turn has run', async () => {
+    const { app } = createServer({ port: 0, host: '127.0.0.1', execTimeoutMs: 1000 }, vi.fn())
+    const res = await request(app).get('/api/limits')
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ rate_limit: null })
+  })
+
+  describe('API errors are always the OpenAI JSON error shape, never an HTML page', () => {
+    const make = (extra = {}) => createServer({ port: 0, host: '127.0.0.1', execTimeoutMs: 1000, ...extra }, vi.fn()).app
+
+    it('answers an unknown /v1 endpoint with a JSON 404', async () => {
+      const res = await request(make()).post('/v1/embeddings').send({ model: 'x', input: 'hi' })
+      expect(res.status).toBe(404)
+      expect(res.headers['content-type']).toMatch(/application\/json/)
+      expect(res.body.error).toEqual(expect.objectContaining({ type: 'invalid_request_error', code: 'unknown_url', param: null }))
+    })
+
+    it('answers a body that is not valid JSON with a JSON 400 and no stack trace', async () => {
+      const res = await request(make()).post('/v1/chat/completions').set('Content-Type', 'application/json').send('{bad')
+      expect(res.status).toBe(400)
+      expect(res.body.error).toEqual(expect.objectContaining({ type: 'invalid_request_error', code: 'invalid_json' }))
+      expect(res.text).not.toMatch(/node_modules|at JSON\.parse/)
+    })
+
+    it('answers a body over the configured limit with a JSON 413 naming the limit', async () => {
+      const res = await request(make({ bodyLimit: '1kb' })).post('/v1/chat/completions')
+        .send({ messages: [{ role: 'user', content: 'x'.repeat(5000) }] })
+      expect(res.status).toBe(413)
+      expect(res.body.error.code).toBe('request_too_large')
+      expect(res.body.error.message).toContain('1kb')
+    })
+
+    it('accepts a body well past Express\'s own 100kb default', async () => {
+      const res = await request(make()).post('/v1/chat/completions')
+        .send({ sessionId: 's1', projectPath: '/definitely/not/a/dir', messages: [{ role: 'user', content: 'x'.repeat(300_000) }] })
+      // Reached the route's own validation (a bad projectPath), not the body-size guard.
+      expect(res.status).toBe(400)
+      expect(res.body.error.type).toBe('invalid_project_path')
+    })
+
+    it('leaves non-API paths to the static file handler\'s own 404', async () => {
+      const res = await request(make()).get('/nope.html')
+      expect(res.status).toBe(404)
+      expect(res.headers['content-type']).not.toMatch(/application\/json/)
+    })
+  })
+
   describe('Cross-origin / DNS-rebinding protection on HTTP routes', () => {
     it('rejects a request whose Host header is not a loopback hostname, even without Origin', async () => {
       const { app } = createServer({ port: 0, host: '127.0.0.1', execTimeoutMs: 1000 }, vi.fn())

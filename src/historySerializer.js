@@ -9,7 +9,7 @@ export function extractText(content) {
   return null
 }
 
-function renderMessage(message) {
+function renderMessage(message, images) {
   const { role, content, tool_calls: toolCalls, tool_call_id: toolCallId } = message
 
   if (role === 'system' || role === 'developer') return ''
@@ -32,10 +32,54 @@ function renderMessage(message) {
     return text ? `Assistant: ${text}\n\n` : ''
   }
 
-  const text = extractText(content)
+  const text = images ? extractUserText(content, images) : extractText(content)
   return text ? `User: ${text}\n\n` : ''
 }
 
+// An OpenAI image_url part is either a base64 data URI or a plain URL. Both
+// map onto an Anthropic image block; a URL is passed through for the API to
+// fetch itself (this server never fetches a client-named URL).
+const DATA_URI_PATTERN = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=\s]+)$/
+
+export function parseImageUrl(url) {
+  if (typeof url !== 'string') return null
+  const dataUri = DATA_URI_PATTERN.exec(url)
+  if (dataUri) return { type: 'base64', media_type: dataUri[1], data: dataUri[2].replace(/\s+/g, '') }
+  if (/^https?:\/\/\S+$/.test(url)) return { type: 'url', url }
+  return null
+}
+
+// A user message's text with each image replaced by a numbered marker, so
+// the transcript still says where in the conversation each image belongs
+// once the images themselves travel as separate blocks after it.
+function extractUserText(content, images) {
+  if (!Array.isArray(content)) return extractText(content)
+  let text = ''
+  for (const part of content) {
+    if (part?.type === 'text' && typeof part.text === 'string') {
+      text += part.text
+    } else if (part?.type === 'image_url') {
+      const source = parseImageUrl(part.image_url?.url)
+      if (!source) continue
+      images.push(source)
+      text += `${text && !/\s$/.test(text) ? ' ' : ''}[image ${images.length}]`
+    }
+  }
+  return text
+}
+
 export function serializeHistory(messages) {
-  return messages.map(renderMessage).join('').trimEnd()
+  return messages.map((message) => renderMessage(message)).join('').trimEnd()
+}
+
+// Same transcript, plus the images it refers to, in marker order. The CLI
+// takes one user turn per request, so images from every turn of the history
+// ride along on that single message rather than on their original turns.
+export function serializeHistoryWithImages(messages) {
+  const images = []
+  let content = messages.map((message) => renderMessage(message, images)).join('').trimEnd()
+  if (images.length > 0) {
+    content += `\n\n(The ${images.length === 1 ? 'image' : `${images.length} images`} referred to above ${images.length === 1 ? 'is' : 'are'} attached below, in the same order as the [image N] markers.)`
+  }
+  return { content, images }
 }

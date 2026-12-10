@@ -6,11 +6,15 @@
 // needs — or gets — a faithfully rendered terminal: the observability feed
 // is plain assistant text, and the login flow only needs a URL/code
 // extracted from raw output, not a real screen.
-export function createSessionStreamHandler({ turnSessions, events, loginSession }) {
+export function createSessionStreamHandler({ turnSessions, events, loginSession, limits = () => null }) {
   return (ws, _request) => {
     let loginOutputListener = null
 
     ws.send(JSON.stringify({ type: 'snapshot', sessions: turnSessions.list() }))
+    // The plan-usage reading from the most recent turn, if there has been
+    // one; later readings arrive as limits:update events on the bus below.
+    const rateLimit = limits()
+    if (rateLimit) ws.send(JSON.stringify({ type: 'limits:update', rateLimit }))
     const unsubscribe = events.subscribe((message) => {
       ws.send(JSON.stringify(message))
     })

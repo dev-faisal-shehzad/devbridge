@@ -35,6 +35,18 @@ describe('createSessionStreamHandler', () => {
     expect(ws.send).toHaveBeenCalledWith(JSON.stringify({ type: 'snapshot', sessions }))
   })
 
+  it('follows the snapshot with the latest plan-usage reading when there is one, and sends nothing extra when there is not', () => {
+    const rateLimit = { status: 'allowed', unifiedWindows: { seven_day: { utilization: 0.74 } } }
+    const withReading = fakeWs()
+    createSessionStreamHandler({ turnSessions: fakeTurnSessions(), events: fakeEvents(), loginSession: fakeLoginSession(), limits: () => rateLimit })(withReading, {})
+    expect(withReading.send.mock.calls.map(([frame]) => JSON.parse(frame).type)).toEqual(['snapshot', 'limits:update'])
+    expect(JSON.parse(withReading.send.mock.calls[1][0]).rateLimit).toEqual(rateLimit)
+
+    const without = fakeWs()
+    wire(without, fakeTurnSessions(), fakeEvents(), fakeLoginSession())
+    expect(without.send).toHaveBeenCalledTimes(1)
+  })
+
   it('forwards every message published on the shared event bus to the socket', () => {
     const ws = fakeWs()
     const events = fakeEvents()

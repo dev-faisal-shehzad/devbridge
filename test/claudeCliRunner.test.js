@@ -97,6 +97,39 @@ describe('createClaudeCliRunner', () => {
     expect(args).not.toContain('--resume')
   })
 
+  it('sends a turn with images as one structured user line on stdin, using the CLI\'s JSON input format', () => {
+    const child = fakeChild()
+    const spawnFn = vi.fn(() => child)
+    const runner = createClaudeCliRunner(spawnFn)
+    const images = [{ type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' }, { type: 'url', url: 'https://example.com/a.jpg' }]
+    runner.runTurn({ content: 'User: What is this? [image 1] [image 2]', images, projectPath: '/app/workspace/proj' })
+    const [, args] = spawnFn.mock.calls[0]
+    expect(args[args.indexOf('--input-format') + 1]).toBe('stream-json')
+    expect(child.stdin.write).toHaveBeenCalledTimes(1)
+    const written = child.stdin.write.mock.calls[0][0]
+    expect(written.endsWith('\n')).toBe(true)
+    expect(written.trim().split('\n')).toHaveLength(1)
+    expect(JSON.parse(written)).toEqual({
+      type: 'user',
+      message: { role: 'user', content: [
+        { type: 'text', text: 'User: What is this? [image 1] [image 2]' },
+        { type: 'image', source: images[0] },
+        { type: 'image', source: images[1] },
+      ] },
+    })
+    expect(child.stdin.end).toHaveBeenCalled()
+  })
+
+  it('keeps plain-text stdin and no --input-format flag for a turn without images', () => {
+    const child = fakeChild()
+    const spawnFn = vi.fn(() => child)
+    const runner = createClaudeCliRunner(spawnFn)
+    runner.runTurn({ content: 'hello there', projectPath: '/app/workspace/proj' })
+    const [, args] = spawnFn.mock.calls[0]
+    expect(args).not.toContain('--input-format')
+    expect(child.stdin.write).toHaveBeenCalledWith('hello there')
+  })
+
   it('passes --mcp-config/--strict-mcp-config/--allowedTools from the injected bridge when tools are given', () => {
     const child = fakeChild()
     const spawnFn = vi.fn(() => child)
@@ -110,15 +143,41 @@ describe('createClaudeCliRunner', () => {
     expect(args[args.indexOf('--allowedTools') + 1]).toBe('mcp__client-tools__get_weather')
   })
 
-  it('does not pass mcp args when no tools are given', () => {
+  it('passes no mcp config or allow list when no tools are given, but still --strict-mcp-config so the host\'s own MCP servers never load', () => {
     const child = fakeChild()
     const spawnFn = vi.fn(() => child)
     const runner = createClaudeCliRunner(spawnFn)
     runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj' })
     const [, args] = spawnFn.mock.calls[0]
     expect(args).not.toContain('--mcp-config')
-    expect(args).not.toContain('--strict-mcp-config')
     expect(args).not.toContain('--allowedTools')
+    expect(args.filter((a) => a === '--strict-mcp-config')).toHaveLength(1)
+  })
+
+  it('passes --strict-mcp-config exactly once when tools are given', () => {
+    const child = fakeChild()
+    const spawnFn = vi.fn(() => child)
+    const fakeCreateMcpBridge = vi.fn(() => ({ mcpConfigPath: '/tmp/fake/mcp-config.json', allowedToolNames: ['mcp__client-tools__get_weather'], cleanup: vi.fn() }))
+    const runner = createClaudeCliRunner(spawnFn, { createMcpBridge: fakeCreateMcpBridge })
+    runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', tools: [{ type: 'function', function: { name: 'get_weather', parameters: {} } }] })
+    const [, args] = spawnFn.mock.calls[0]
+    expect(args.filter((a) => a === '--strict-mcp-config')).toHaveLength(1)
+  })
+
+  it('disables the whole built-in tool set with an empty --tools list, with or without client tools (does not drift when the CLI adds a tool)', () => {
+    const fakeCreateMcpBridge = vi.fn(() => ({ mcpConfigPath: '/tmp/fake/mcp-config.json', allowedToolNames: ['mcp__client-tools__get_weather'], cleanup: vi.fn() }))
+    for (const tools of [undefined, [{ type: 'function', function: { name: 'get_weather', parameters: {} } }]]) {
+      const spawnFn = vi.fn(() => fakeChild())
+      const runner = createClaudeCliRunner(spawnFn, { createMcpBridge: fakeCreateMcpBridge })
+      runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', tools })
+      const [, args] = spawnFn.mock.calls[0]
+      const idx = args.indexOf('--tools')
+      expect(idx).toBeGreaterThan(-1)
+      expect(args[idx + 1]).toBe('')
+      // --tools is variadic: the next argument must be another flag, or it
+      // would be swallowed as a tool name and re-enable that tool.
+      expect(args[idx + 2]).toMatch(/^--/)
+    }
   })
 
   it('builds the mcp config via the injected createMcpBridge and calls its cleanup once the process closes', async () => {
@@ -155,6 +214,7 @@ describe('createClaudeCliRunner', () => {
       'EnterWorktree', 'ExitWorktree', 'ListAgents', 'Monitor', 'NotebookEdit',
       'PushNotification', 'Read', 'RemoteTrigger', 'ReportFindings', 'ScheduleWakeup',
       'SendMessage', 'Skill', 'TaskStop', 'ToolSearch', 'WebFetch', 'WebSearch', 'Workflow', 'Write',
+      'Glob', 'Grep', 'LSP', 'ListMcpResourcesTool', 'ReadMcpResourceDirTool', 'ReadMcpResourceTool',
     ]
     expect(new Set(names)).toEqual(new Set(expected))
   })
@@ -182,13 +242,26 @@ describe('createClaudeCliRunner', () => {
     expect(args.slice(idx + 1)).toContain('Task')
   })
 
+  it('replaces Claude Code\'s own system prompt instead of appending to it, and loads none of the host\'s settings', () => {
+    const child = fakeChild()
+    const spawnFn = vi.fn(() => child)
+    const runner = createClaudeCliRunner(spawnFn)
+    runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', systemPrompt: 'Be terse.' })
+    const [, args] = spawnFn.mock.calls[0]
+    expect(args).not.toContain('--append-system-prompt')
+    expect(args).toContain('--system-prompt')
+    const idx = args.indexOf('--setting-sources')
+    expect(idx).toBeGreaterThan(-1)
+    expect(args[idx + 1]).toBe('')
+  })
+
   it('always injects the corrective system prompt, combined with a client-supplied one', () => {
     const child = fakeChild()
     const spawnFn = vi.fn(() => child)
     const runner = createClaudeCliRunner(spawnFn)
     runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', systemPrompt: 'Be terse.' })
     const [, args] = spawnFn.mock.calls[0]
-    const value = args[args.indexOf('--append-system-prompt') + 1]
+    const value = args[args.indexOf('--system-prompt') + 1]
     expect(value).toContain('not as Claude Code')
     expect(value).toContain('Be terse.')
   })
@@ -201,7 +274,7 @@ describe('createClaudeCliRunner', () => {
     const [, args] = spawnFn.mock.calls[0]
     expect(args).toContain('--disallowedTools')
     expect(args).toContain('Bash')
-    const value = args[args.indexOf('--append-system-prompt') + 1]
+    const value = args[args.indexOf('--system-prompt') + 1]
     expect(value).toContain('not as Claude Code')
     expect(value).toContain('Be terse.')
   })
@@ -212,7 +285,7 @@ describe('createClaudeCliRunner', () => {
     const runner = createClaudeCliRunner(spawnFn)
     runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj' })
     const [, args] = spawnFn.mock.calls[0]
-    const value = args[args.indexOf('--append-system-prompt') + 1]
+    const value = args[args.indexOf('--system-prompt') + 1]
     expect(value).toContain('not as Claude Code')
   })
 
@@ -224,7 +297,7 @@ describe('createClaudeCliRunner', () => {
     const tools = [{ type: 'function', function: { name: 'get_weather', parameters: {} } }]
     runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', tools, requireToolUse: true })
     const [, args] = spawnFn.mock.calls[0]
-    const value = args[args.indexOf('--append-system-prompt') + 1]
+    const value = args[args.indexOf('--system-prompt') + 1]
     expect(value).toContain('must call')
   })
 
@@ -246,7 +319,7 @@ describe('createClaudeCliRunner', () => {
     const idx = args.indexOf('--allowedTools')
     expect(args[idx + 1]).toBe('mcp__client-tools__get_time')
     expect(args[idx + 2]).not.toBe('mcp__client-tools__get_weather')
-    const promptValue = args[args.indexOf('--append-system-prompt') + 1]
+    const promptValue = args[args.indexOf('--system-prompt') + 1]
     expect(promptValue).toContain('get_time')
   })
 
@@ -367,7 +440,33 @@ describe('createClaudeCliRunner', () => {
       stopReason: 'end_turn',
       subtype: 'success',
       model: null,
+      errorKind: null,
+      apiErrorStatus: null,
     })
+  })
+
+  it('reports why a failed turn failed: the assistant event\'s error kind and the result line\'s upstream status', async () => {
+    const child = fakeChild()
+    const runner = createClaudeCliRunner(vi.fn(() => child))
+    const { promise } = runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj' })
+    child.stdout.emit('data', JSON.stringify({ type: 'assistant', error: 'model_not_found', message: { content: [{ type: 'text', text: 'no such model' }] } }) + '\n')
+    child.stdout.emit('data', resultLine({ is_error: true, result: 'no such model', api_error_status: 404 }))
+    const outcome = await promise
+    expect(outcome.isError).toBe(true)
+    expect(outcome.errorKind).toBe('model_not_found')
+    expect(outcome.apiErrorStatus).toBe(404)
+  })
+
+  it('hands each rate_limit_event to onRateLimit as it arrives', async () => {
+    const child = fakeChild()
+    const runner = createClaudeCliRunner(vi.fn(() => child))
+    const onRateLimit = vi.fn()
+    const { promise } = runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', onRateLimit })
+    const info = { status: 'allowed', resetsAt: 1797084000, rateLimitType: 'seven_day' }
+    child.stdout.emit('data', JSON.stringify({ type: 'rate_limit_event', rate_limit_info: info }) + '\n')
+    child.stdout.emit('data', resultLine())
+    await promise
+    expect(onRateLimit).toHaveBeenCalledWith(info)
   })
 
   it('resolves with the real serving model captured from a message_start event', async () => {

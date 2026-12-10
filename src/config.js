@@ -21,5 +21,9 @@ export function loadConfig(env = process.env) {
     readinessTimeoutMs: env.READINESS_TIMEOUT_MS ? parseNumber(env.READINESS_TIMEOUT_MS, 5000) : 5000,
     readinessSettleMs: env.READINESS_SETTLE_MS ? parseNumber(env.READINESS_SETTLE_MS, 250) : 250,
     trustedHosts: parseTrustedHosts(env.TRUSTED_HOSTS),
+    // Largest JSON request body accepted. Express's own default (100kb) is
+    // smaller than an ordinary long conversation, let alone one carrying
+    // base64 images.
+    bodyLimit: env.BODY_LIMIT || '25mb',
   }
 }

@@ -4,6 +4,7 @@ import os from 'node:os'
 import express from 'express'
 import request from 'supertest'
 import { createChatCompletionsRouter } from '../src/routes/chatCompletions.js'
+import { createChatTurns, stripJsonFence } from '../src/chatTurn.js'
 import { createTurnSessions } from '../src/turnSessions.js'
 import { createTurnEvents } from '../src/turnEvents.js'
 
@@ -202,14 +203,50 @@ describe('POST /v1/chat/completions', () => {
       expect(runner.pending[0].opts.projectPath).toBe('/app/workspace/proj')
     })
 
-    it('still returns 400 when sessionId/projectPath are missing from both headers and body', async () => {
+    it('runs a request that names no session at all under a generated id of its own (what a stock OpenAI client sends)', async () => {
+      const runner = fakeRunner()
+      const { app, sessions } = appWith(runner)
+      const first = request(app).post('/v1/chat/completions').send({ messages: [{ role: 'user', content: 'hi' }] }).then((r) => r)
+      const second = request(app).post('/v1/chat/completions').send({ messages: [{ role: 'user', content: 'hi' }] }).then((r) => r)
+      // Both are in flight at once: neither waits on, nor is refused by, the other's session lock.
+      await waitForPending(runner, 2)
+      runner.pending[0].resolve(outcome())
+      runner.pending[1].resolve(outcome())
+      const [a, b] = await Promise.all([first, second])
+      expect(a.status).toBe(200)
+      expect(b.status).toBe(200)
+      const ids = sessions.list().map((x) => x.sessionId)
+      expect(ids).toHaveLength(2)
+      expect(ids.every((id) => id.startsWith('anon-'))).toBe(true)
+      expect(new Set(ids).size).toBe(2)
+    })
+
+    it('still rejects a sessionId that is given but is not a string', async () => {
       const runner = fakeRunner()
       const { app } = appWith(runner)
-      const res = await request(app).post('/v1/chat/completions').send({
-        messages: [{ role: 'user', content: 'hi' }],
-      })
+      const res = await request(app).post('/v1/chat/completions').send({ sessionId: 42, messages: [{ role: 'user', content: 'hi' }] })
       expect(res.status).toBe(400)
       expect(res.body.error.type).toBe('invalid_request_error')
+    })
+
+    it('keeps only the most recent generated sessions, so requests without a session id cannot grow the store without bound', async () => {
+      const runner = fakeRunner()
+      const events = createTurnEvents()
+      const sessions = createTurnSessions(() => ({ isDirectory: () => true }), events)
+      const removed = []
+      events.subscribe((e) => { if (e.type === 'session:remove') removed.push(e.sessionId) })
+      const app = express()
+      app.use(express.json())
+      app.use(createChatCompletionsRouter({ sessions, runner, timeoutMs: 1000, events, turns: createChatTurns({ sessions, runner, timeoutMs: 1000, events, maxAnonymousSessions: 2 }) }))
+      for (let i = 0; i < 4; i += 1) {
+        const pending = request(app).post('/v1/chat/completions').send({ messages: [{ role: 'user', content: 'hi' }] }).then((r) => r)
+        await waitForPending(runner, i + 1)
+        runner.pending[i].resolve(outcome())
+        await pending
+        await flushMicrotasks()
+      }
+      expect(sessions.list()).toHaveLength(2)
+      expect(removed).toHaveLength(2)
     })
 
     it('defaults projectPath to a fixed temp directory when sessionId is given but projectPath is omitted entirely', async () => {
@@ -329,19 +366,70 @@ describe('POST /v1/chat/completions', () => {
     expect(res.body.error.type).toBe('invalid_request_error')
   })
 
-  it('returns 400 for a non-text content part instead of silently dropping it (anti-goal)', async () => {
+  it('returns 400 for a content part it cannot carry (audio, files) instead of silently dropping it (anti-goal)', async () => {
     const runner = fakeRunner()
     const { app } = appWith(runner)
     const res = await request(app).post('/v1/chat/completions').send({
       sessionId: 's1', projectPath: '/app/workspace/proj',
       messages: [
-        { role: 'user', content: 'what is this?' },
-        { role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/x.png' } }] },
+        { role: 'user', content: [{ type: 'text', text: 'transcribe' }, { type: 'input_audio', input_audio: { data: 'AAAA', format: 'wav' } }] },
       ],
     })
     expect(res.status).toBe(400)
     expect(res.body.error.type).toBe('invalid_request_error')
     expect(runner.pending).toHaveLength(0)
+  })
+
+  describe('image input', () => {
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+
+    it('hands image_url parts to the runner as image sources, with numbered markers left in the transcript', async () => {
+      const runner = fakeRunner()
+      const { app } = appWith(runner)
+      const pending = request(app).post('/v1/chat/completions').send({
+        sessionId: 's1',
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'What is this?' }, { type: 'image_url', image_url: { url: png } }] },
+          { role: 'assistant', content: 'A cat.' },
+          { role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/dog.jpg' } }, { type: 'text', text: ' And this?' }] },
+        ],
+      }).then((r) => r)
+      await waitForPending(runner)
+      const { content, images } = runner.pending[0].opts
+      expect(images).toEqual([
+        { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' },
+        { type: 'url', url: 'https://example.com/dog.jpg' },
+      ])
+      expect(content).toContain('User: What is this? [image 1]')
+      expect(content).toContain('User: [image 2] And this?')
+      runner.pending[0].resolve(outcome())
+      expect((await pending).status).toBe(200)
+    })
+
+    it('passes no images for a text-only request', async () => {
+      const runner = fakeRunner()
+      const { app } = appWith(runner)
+      const pending = request(app).post('/v1/chat/completions').send({ sessionId: 's1', messages: [{ role: 'user', content: 'hi' }] }).then((r) => r)
+      await waitForPending(runner)
+      expect(runner.pending[0].opts.images).toEqual([])
+      expect(runner.pending[0].opts.content).toBe('User: hi')
+      runner.pending[0].resolve(outcome())
+      await pending
+    })
+
+    it.each([
+      ['an image on an assistant message', [{ role: 'assistant', content: [{ type: 'image_url', image_url: { url: png } }] }, { role: 'user', content: 'hi' }]],
+      ['a data URI that is not a supported image type', [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/svg+xml;base64,AAAA' } }] }]],
+      ['a URL that is neither http(s) nor a data URI', [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'file:///etc/passwd' } }] }]],
+      ['an image_url part with no url', [{ role: 'user', content: [{ type: 'image_url' }] }]],
+    ])('rejects %s with a 400', async (_name, messages) => {
+      const runner = fakeRunner()
+      const { app } = appWith(runner)
+      const res = await request(app).post('/v1/chat/completions').send({ sessionId: 's1', messages })
+      expect(res.status).toBe(400)
+      expect(res.body.error.type).toBe('invalid_request_error')
+      expect(runner.pending).toHaveLength(0)
+    })
   })
 
   it('rejects a model value with characters outside a safe alias charset', async () => {
@@ -496,6 +584,87 @@ describe('POST /v1/chat/completions', () => {
     expect(res.status).toBe(500)
     expect(res.body.error.type).toBe('server_error')
     expect(res.body.error.message).toMatch(/exited with code 127/)
+  })
+
+  it.each([
+    ['authentication_failed', null, 401, 'authentication_error', 'not_signed_in', 'false'],
+    ['model_not_found', 404, 404, 'invalid_request_error', 'model_not_found', 'false'],
+    ['rate_limit', 429, 429, 'rate_limit_error', 'rate_limit_exceeded', undefined],
+    ['billing_error', null, 429, 'insufficient_quota', 'insufficient_quota', 'false'],
+    ['overloaded', 529, 503, 'server_error', 'overloaded', undefined],
+    [null, 429, 429, 'rate_limit_error', 'rate_limit_exceeded', undefined],
+  ])('maps a turn that failed with %s (upstream status %s) to HTTP %i %s', async (errorKind, apiErrorStatus, status, type, code, shouldRetry) => {
+    const runner = fakeRunner()
+    const { app } = appWith(runner)
+    const reqPromise = request(app).post('/v1/chat/completions').send({
+      sessionId: 's1', projectPath: '/app/workspace/proj', messages: [{ role: 'user', content: 'hi' }],
+    }).then((r) => r)
+    await waitForPending(runner)
+    runner.pending[0].resolve(outcome({ isError: true, subtype: 'success', text: 'upstream said no', errorKind, apiErrorStatus }))
+    const res = await reqPromise
+    expect(res.status).toBe(status)
+    expect(res.body.error).toEqual(expect.objectContaining({ type, code }))
+    expect(res.body.error).toHaveProperty('param')
+    expect(res.headers['x-should-retry']).toBe(shouldRetry)
+  })
+
+  it('tells the caller how to fix a signed-out server, and names the model parameter for an unknown model', async () => {
+    for (const [errorKind, expected] of [['authentication_failed', /Sign In/], ['model_not_found', /upstream said no/]]) {
+      const runner = fakeRunner()
+      const { app } = appWith(runner)
+      const reqPromise = request(app).post('/v1/chat/completions').send({ sessionId: 's1', messages: [{ role: 'user', content: 'hi' }] }).then((r) => r)
+      await waitForPending(runner)
+      runner.pending[0].resolve(outcome({ isError: true, subtype: 'success', text: 'upstream said no', errorKind }))
+      const res = await reqPromise
+      expect(res.body.error.message).toMatch(expected)
+      if (errorKind === 'model_not_found') expect(res.body.error.param).toBe('model')
+    }
+  })
+
+  it('keeps the latest plan-usage reading and publishes it to the dashboard as it arrives', async () => {
+    const runner = fakeRunner()
+    const events = createTurnEvents()
+    const sessions = createTurnSessions(() => ({ isDirectory: () => true }), events)
+    const turns = createChatTurns({ sessions, runner, timeoutMs: 1000, events })
+    const published = []
+    events.subscribe((e) => { if (e.type === 'limits:update') published.push(e.rateLimit) })
+    const app = express()
+    app.use(express.json())
+    app.use(createChatCompletionsRouter({ sessions, runner, timeoutMs: 1000, events, turns }))
+    expect(turns.rateLimit()).toBeNull()
+    const pending = request(app).post('/v1/chat/completions').send({ messages: [{ role: 'user', content: 'hi' }] }).then((r) => r)
+    await waitForPending(runner)
+    runner.pending[0].opts.onRateLimit({ status: 'allowed', unifiedWindows: { seven_day: { utilization: 0.74 } } })
+    runner.pending[0].resolve(outcome())
+    await pending
+    expect(turns.rateLimit()).toEqual(expect.objectContaining({ status: 'allowed', observedAt: expect.any(Number) }))
+    expect(published).toHaveLength(1)
+    expect(published[0].unifiedWindows.seven_day.utilization).toBe(0.74)
+  })
+
+  it('sends Retry-After on a rate-limited turn when the CLI reported when the limit resets', async () => {
+    const runner = fakeRunner()
+    const { app } = appWith(runner)
+    const reqPromise = request(app).post('/v1/chat/completions').send({ sessionId: 's1', messages: [{ role: 'user', content: 'hi' }] }).then((r) => r)
+    await waitForPending(runner)
+    runner.pending[0].opts.onRateLimit({ status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 120 })
+    runner.pending[0].resolve(outcome({ isError: true, subtype: 'success', text: 'limit reached', errorKind: 'rate_limit' }))
+    const res = await reqPromise
+    expect(res.status).toBe(429)
+    const retryAfter = Number(res.headers['retry-after'])
+    expect(retryAfter).toBeGreaterThan(100)
+    expect(retryAfter).toBeLessThanOrEqual(120)
+  })
+
+  it('never reports the CLI\'s "success" subtype as an error code', async () => {
+    const runner = fakeRunner()
+    const { app } = appWith(runner)
+    const reqPromise = request(app).post('/v1/chat/completions').send({ sessionId: 's1', messages: [{ role: 'user', content: 'hi' }] }).then((r) => r)
+    await waitForPending(runner)
+    runner.pending[0].resolve(outcome({ isError: true, subtype: 'success', text: 'boom' }))
+    const res = await reqPromise
+    expect(res.status).toBe(500)
+    expect(res.body.error).toEqual({ message: 'boom', type: 'assistant_error', param: null, code: null })
   })
 
   it('returns 500 with type assistant_error when the turn itself reports an error', async () => {
@@ -839,15 +1008,70 @@ describe('POST /v1/chat/completions', () => {
       expect(runner.pending[0].opts.effort).toBe('high')
     })
 
-    it('rejects reasoning_effort values the CLI does not support (e.g. "none")', async () => {
+    it('maps OpenAI-only reasoning_effort levels ("none", "minimal") to the CLI\'s lowest level instead of rejecting them', async () => {
+      for (const level of ['none', 'minimal']) {
+        const runner = fakeRunner()
+        const { app } = appWith(runner)
+        const reqPromise = request(app).post('/v1/chat/completions').send({
+          sessionId: 's1', projectPath: '/app/workspace/proj', reasoning_effort: level,
+          messages: [{ role: 'user', content: 'hi' }],
+        }).then((r) => r)
+        await waitForPending(runner)
+        runner.pending[0].resolve(outcome())
+        expect((await reqPromise).status).toBe(200)
+        expect(runner.pending[0].opts.effort).toBe('low')
+      }
+    })
+
+    it('rejects a reasoning_effort value that is neither an OpenAI nor a CLI level, naming the parameter', async () => {
       const runner = fakeRunner()
       const { app } = appWith(runner)
       const res = await request(app).post('/v1/chat/completions').send({
-        sessionId: 's1', projectPath: '/app/workspace/proj', reasoning_effort: 'none',
+        sessionId: 's1', projectPath: '/app/workspace/proj', reasoning_effort: 'turbo',
         messages: [{ role: 'user', content: 'hi' }],
       })
       expect(res.status).toBe(400)
-      expect(res.body.error.type).toBe('invalid_request_error')
+      expect(res.body.error).toEqual(expect.objectContaining({ type: 'invalid_request_error', param: 'reasoning_effort', code: null }))
+    })
+
+    it('reports finish_reason stop, not tool_calls, when the CLI ends a json_schema turn on its internal StructuredOutput tool', async () => {
+      const runner = fakeRunner()
+      const { app } = appWith(runner)
+      const promise = request(app)
+        .post('/v1/chat/completions')
+        .set('X-Session-Id', 'abc')
+        .send({ messages: [{ role: 'user', content: 'Capital of France?' }], response_format: { type: 'json_schema', json_schema: { name: 'a', schema: { type: 'object' } } } })
+        .then((r) => r)
+      await waitForPending(runner)
+      // What the real CLI reports: stop_reason tool_use, the JSON as the
+      // result text, and no client tool calls at all.
+      runner.pending[0].resolve(outcome({ text: '{"capital":"Paris"}', stopReason: 'tool_use' }))
+      const res = await promise
+      expect(res.status).toBe(200)
+      expect(res.body.choices[0].finish_reason).toBe('stop')
+      expect(res.body.choices[0].message.content).toBe('{"capital":"Paris"}')
+      expect(res.body.choices[0].message.tool_calls).toBeUndefined()
+    })
+
+    it('streams a json_schema result as one content chunk taken from the final result, never the prose/partial deltas, and finishes with stop', async () => {
+      const runner = fakeRunner()
+      const { app } = appWith(runner)
+      const promise = request(app)
+        .post('/v1/chat/completions')
+        .set('X-Session-Id', 'abc')
+        .send({ stream: true, messages: [{ role: 'user', content: 'Capital of France?' }], response_format: { type: 'json_schema', json_schema: { name: 'a', schema: { type: 'object' } } } })
+        .then((r) => r)
+      await waitForPending(runner)
+      // The real CLI delivers the JSON through its StructuredOutput tool,
+      // so no text delta carries it; any text delta it does emit is prose
+      // that must not be mixed into a JSON-only response.
+      runner.pending[0].opts.onDelta?.('Sure, here it is: ')
+      runner.pending[0].resolve(outcome({ text: '{"capital":"Paris"}', stopReason: 'tool_use' }))
+      const res = await promise
+      const chunks = parseSseEvents(res.text).slice(0, -1).map((e) => JSON.parse(e))
+      const content = chunks.map((c) => c.choices[0]?.delta?.content ?? '').join('')
+      expect(content).toBe('{"capital":"Paris"}')
+      expect(chunks.at(-1).choices[0].finish_reason).toBe('stop')
     })
 
     it('maps response_format json_schema to the runner as jsonSchema', async () => {
@@ -878,11 +1102,11 @@ describe('POST /v1/chat/completions', () => {
       expect(res.body.error.type).toBe('invalid_request_error')
     })
 
-    it('ignores response_format type text/json_object as a no-op', async () => {
+    it('treats response_format type text as a no-op', async () => {
       const runner = fakeRunner()
       const { app } = appWith(runner)
       const reqPromise = request(app).post('/v1/chat/completions').send({
-        sessionId: 's1', projectPath: '/app/workspace/proj', response_format: { type: 'json_object' },
+        sessionId: 's1', projectPath: '/app/workspace/proj', response_format: { type: 'text' },
         messages: [{ role: 'user', content: 'hi' }],
       })
       reqPromise.catch(() => {})
@@ -890,6 +1114,43 @@ describe('POST /v1/chat/completions', () => {
       runner.pending[0].resolve(outcome())
       await reqPromise
       expect(runner.pending[0].opts.jsonSchema).toBeUndefined()
+    })
+
+    it('handles response_format json_object by instruction, and strips a wrapping code fence so the reply parses as JSON', async () => {
+      const runner = fakeRunner()
+      const { app } = appWith(runner)
+      const reqPromise = request(app).post('/v1/chat/completions').send({
+        sessionId: 's1', projectPath: '/app/workspace/proj', response_format: { type: 'json_object' },
+        messages: [{ role: 'system', content: 'Be terse.' }, { role: 'user', content: 'hi' }],
+      }).then((r) => r)
+      await waitForPending(runner)
+      const { opts } = runner.pending[0]
+      // No schema is forced: a schema-less object through --json-schema came back empty or with stringified values.
+      expect(opts.jsonSchema).toBeUndefined()
+      expect(opts.systemPrompt).toContain('Be terse.')
+      expect(opts.systemPrompt).toMatch(/single valid JSON object/)
+      runner.pending[0].resolve(outcome({ text: '```json\n{"a": 1, "list": [1, 2]}\n```' }))
+      const res = await reqPromise
+      expect(JSON.parse(res.body.choices[0].message.content)).toEqual({ a: 1, list: [1, 2] })
+    })
+
+    it('streams a json_object reply as one fence-free chunk, not the raw deltas', async () => {
+      const runner = fakeRunner()
+      const { app } = appWith(runner)
+      const reqPromise = request(app).post('/v1/chat/completions').send({
+        sessionId: 's1', stream: true, response_format: { type: 'json_object' }, messages: [{ role: 'user', content: 'hi' }],
+      }).then((r) => r)
+      await waitForPending(runner)
+      expect(runner.pending[0].opts.onDelta).toBeUndefined()
+      runner.pending[0].resolve(outcome({ text: '```json\n{"a": 1}\n```' }))
+      const chunks = parseSseEvents((await reqPromise).text).slice(0, -1).map((e) => JSON.parse(e))
+      expect(chunks.map((c) => c.choices[0]?.delta?.content ?? '').join('')).toBe('{"a": 1}')
+    })
+
+    it('leaves already-bare JSON, and text that merely contains a fence, untouched', () => {
+      expect(stripJsonFence('{"a": 1}')).toBe('{"a": 1}')
+      expect(stripJsonFence('```\n{"a": 1}\n```')).toBe('{"a": 1}')
+      expect(stripJsonFence('Here:\n```json\n{"a": 1}\n```\nDone.')).toBe('Here:\n```json\n{"a": 1}\n```\nDone.')
     })
 
     it('rejects a request with logprobs: true (the CLI has no logprob data to return)', async () => {

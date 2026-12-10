@@ -4,6 +4,9 @@ const statusBar = document.getElementById('status-bar')
 const projectTree = document.getElementById('project-tree')
 const sessionDetail = document.getElementById('session-detail')
 const signInButton = document.getElementById('sign-in-button')
+const usagePanel = document.getElementById('usage-panel')
+const usageWindows = document.getElementById('usage-windows')
+const usageNote = document.getElementById('usage-note')
 
 const loginOverlay = document.getElementById('login-overlay')
 const loginStatus = document.getElementById('login-status')
@@ -41,6 +44,47 @@ function escapeHtml(text) {
   const div = document.createElement('div')
   div.textContent = text ?? ''
   return div.innerHTML
+}
+
+const USAGE_WINDOW_LABELS = { five_hour: '5-hour window', seven_day: '7-day window', seven_day_opus: '7-day window (Opus)', seven_day_sonnet: '7-day window (Sonnet)' }
+
+function formatReset(resetsAt) {
+  if (typeof resetsAt !== 'number') return ''
+  const minutes = Math.max(0, Math.round((resetsAt * 1000 - Date.now()) / 60000))
+  if (minutes < 60) return `resets in ${minutes} min`
+  const hours = Math.round(minutes / 60)
+  return hours < 48 ? `resets in ${hours} h` : `resets in ${Math.round(hours / 24)} days`
+}
+
+// The CLI reports "allowed", "allowed_warning" (close to the limit, still
+// served) or a refusal; only a refusal means requests are being turned away.
+function isRefused(status) {
+  return typeof status === 'string' && !status.startsWith('allowed')
+}
+
+// What the CLI last reported about the signed-in plan's usage windows. It
+// only reports alongside a turn, so this is "as of the most recent request",
+// not a live meter.
+function renderUsage(rateLimit) {
+  if (!rateLimit) return
+  usagePanel.hidden = false
+  usageWindows.innerHTML = ''
+  const windows = Object.entries(rateLimit.unifiedWindows ?? {})
+  for (const [name, info] of windows) {
+    const percent = Math.round(Math.min(1, Math.max(0, info.utilization ?? 0)) * 100)
+    const row = document.createElement('div')
+    row.className = `usage-row${isRefused(info.status) ? ' limited' : info.status === 'allowed_warning' || percent >= 80 ? ' high' : ''}`
+    row.innerHTML = `
+      <div class="usage-label"><span>${escapeHtml(USAGE_WINDOW_LABELS[name] ?? name)}</span><span>${percent}%</span></div>
+      <div class="usage-track"><div class="usage-fill" style="width: ${percent}%"></div></div>
+      <div class="usage-reset">${escapeHtml(formatReset(info.resetsAt))}</div>`
+    usageWindows.appendChild(row)
+  }
+  const limited = isRefused(rateLimit.status)
+  usageNote.textContent = limited
+    ? `Limit reached — ${formatReset(rateLimit.resetsAt) || 'requests are being refused'}.`
+    : windows.length === 0 ? 'Within limits.' : ''
+  usageNote.classList.toggle('limited', Boolean(limited))
 }
 
 function renderProjectTree() {
@@ -151,6 +195,19 @@ ws.addEventListener('message', (event) => {
     if (frame.session.status === 'running') liveOutputBySession.set(frame.session.sessionId, '')
     renderProjectTree()
     if (frame.session.sessionId === selectedSessionId) renderSessionDetail()
+    return
+  }
+
+  if (frame.type === 'limits:update') {
+    renderUsage(frame.rateLimit)
+    return
+  }
+
+  if (frame.type === 'session:remove') {
+    sessionsById.delete(frame.sessionId)
+    liveOutputBySession.delete(frame.sessionId)
+    renderProjectTree()
+    if (frame.sessionId === selectedSessionId) renderSessionDetail()
     return
   }
 

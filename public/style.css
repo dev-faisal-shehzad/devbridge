@@ -97,6 +97,58 @@ body {
   color: #ddd;
 }
 
+.usage-panel {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid #333;
+}
+
+.usage-panel[hidden] {
+  display: none;
+}
+
+.usage-row {
+  margin-bottom: 0.6rem;
+  font-size: 0.8rem;
+}
+
+.usage-label {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 0.25rem;
+}
+
+.usage-track {
+  height: 6px;
+  border-radius: 3px;
+  background: #3c3c3c;
+  overflow: hidden;
+}
+
+.usage-fill {
+  height: 100%;
+  background: #4a9d6f;
+}
+
+.usage-row.high .usage-fill {
+  background: #f6d365;
+}
+
+.usage-row.limited .usage-fill {
+  background: #f28b82;
+}
+
+.usage-reset,
+.usage-note {
+  margin: 0.2rem 0 0;
+  font-size: 0.72rem;
+  color: #888;
+}
+
+.usage-note.limited {
+  color: #f28b82;
+}
+
 #sign-in-button {
   margin-top: 0.5rem;
 }

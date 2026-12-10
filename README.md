@@ -6,8 +6,10 @@
 
 DevBridge is a local-only developer tool that wraps the official
 `@anthropic-ai/claude-code` CLI and exposes it as an OpenAI-compatible HTTP
-chat-completions endpoint, a WebSocket terminal stream, and a minimal admin
-dashboard — all in a single Docker container.
+API — Chat Completions (`/v1/chat/completions`), the Responses API
+(`/v1/responses`) and Anthropic's Messages API (`/v1/messages`) — plus a
+minimal admin dashboard, all in a single Docker container. A stock OpenAI
+or Anthropic SDK works against it with only the base URL changed.
 
 ![DevBridge intro](docs/intro.gif)
 
@@ -19,6 +21,7 @@ a self-contained Remotion project.)*
 ## Contents
 
 - [Why this exists](#why-this-exists)
+- [What this is, and what it isn't](#what-this-is-and-what-it-isnt)
 - [Quick start](#quick-start)
 - [Architecture](#architecture)
 - [Running tests](#running-tests)
@@ -35,9 +38,9 @@ The Claude Code CLI gives you Claude itself, backed by a Claude Pro/Team
 **subscription** rather than a usage-priced API key. DevBridge's job is to
 make the *model* reachable the way any other LLM backend is reachable — a
 standard HTTP endpoint that takes OpenAI-style chat-completions requests,
-so local tools, scripts, and OpenAI-SDK-based applications (LangChain,
-LangGraph, the Vercel AI SDK, ...) can point at it like they would point at
-`api.openai.com` (see [Examples](#examples) below), without paying
+so local tools, scripts, and OpenAI- or Anthropic-SDK-based applications
+(LangChain, LangGraph, the Vercel AI SDK, ...) can point at it like they
+would point at `api.openai.com` (see [Examples](#examples) below), without paying
 per-token API rates on top of a subscription you already have — while
 deliberately *not* exposing the CLI's own agentic capabilities (file
 access, shell execution) to do it.
@@ -64,6 +67,27 @@ remote-controllable coding agent.
   are disallowed on every request, unconditionally — there is no header,
   field, or configuration that restores them. This is treated as a
   correctness property of the server, not a client-chosen default.
+
+## What this is, and what it isn't
+
+DevBridge is for **building and exercising an integration**: wire formats,
+streaming, tool calling, structured output, image input and error handling
+all behave the way an OpenAI or Anthropic client expects. It is **not a
+faithful stand-in for the production model API** when the thing you are
+checking is exact model behaviour — a prompt change or an eval score that
+passes through DevBridge may not hold against the real API. The reasons
+are properties of the Claude Code CLI behind it, not bugs to be fixed:
+
+| Difference from the real API | What it means for you |
+|---|---|
+| **Chat history is flattened.** The CLI takes one user turn per request, so the whole `messages` array is sent as a single transcript (`User: …` / `Assistant: …`), not as real alternating turns. | Multi-turn behaviour can differ, most visibly for prompts that depend on the model treating an earlier assistant turn as its own words. |
+| **No sampling controls.** `temperature`, `top_p`, `seed`, `max_tokens` and the penalty fields are accepted and ignored — the CLI has no flag for any of them. | Output is not reproducible, and its length is not capped. |
+| **A small residual prompt.** Your system prompt replaces Claude Code's own, but the CLI still adds a little of its own: a one-line agent identity, the working directory and platform, the model name and the date (under 700 tokens when measured). DevBridge also prepends one short paragraph telling the model it is a general chat model with no file or shell access. | The model's context is close to, but not exactly, what you sent. |
+| **No embeddings.** `/v1/embeddings` returns a 404. | Point embedding calls at a real embeddings provider. |
+| **Reasoning is not returned.** No thinking blocks on `/v1/messages`, no reasoning items on `/v1/responses`. | Clients that display or replay reasoning get none. |
+| **Token usage includes the CLI's overhead.** | `usage` is what the turn really consumed, not what the same request would cost through the API. |
+
+Also see [Known limitations](#known-limitations).
 
 ## Quick start
 
@@ -92,6 +116,7 @@ environment variables — see `.env.example`:
 | `READINESS_TIMEOUT_MS` | `5000` | Max time to wait for the login PTY to become ready. |
 | `READINESS_SETTLE_MS` | `250` | Quiet period used to decide the login PTY has finished its startup banner. |
 | `TRUSTED_HOSTS` | *(empty)* | Hostnames explicitly trusted besides `127.0.0.1`/`localhost`/`::1`. |
+| `BODY_LIMIT` | `25mb` | Largest JSON request body accepted (long histories, base64 images). Over it: `413`. |
 
 `TRUSTED_HOSTS` is a comma-separated list of hostnames (no port — ports are
 ignored, same as the loopback check) for a gateway (LiteLLM, Open WebUI,
@@ -106,7 +131,9 @@ Never set it to a wildcard or to a hostname you don't control.
 DevBridge drives the same underlying `claude` binary through two genuinely
 different interfaces, because the two jobs it does are genuinely different:
 
-- **`POST /v1/chat/completions`** drives the CLI through its own
+- **The API endpoints** (`/v1/chat/completions`, `/v1/responses`,
+  `/v1/messages` — three wire formats over one shared turn path,
+  `src/chatTurn.js`) drive the CLI through its own
   non-interactive scripting interface: `claude -p --output-format
   stream-json --include-partial-messages --verbose --permission-prompts
   none`, launched with plain `child_process.spawn` — no pseudo-terminal.
@@ -116,15 +143,15 @@ different interfaces, because the two jobs it does are genuinely different:
   guessing — the CLI itself emits a final `result` event that says the turn
   is over, so there's nothing to scan for or time out waiting on in the
   happy path.
+  - Every turn also gets `--tools ""` (no built-in tools),
+    `--strict-mcp-config` (no MCP servers from the host),
+    `--setting-sources ""` (none of the host's user or project settings:
+    no hooks, plugins or output styles) and `--system-prompt` (the
+    caller's system prompt replaces Claude Code's own). The only tools a
+    turn can see are the ones the client declared in its request.
   - `--permission-prompts none` turns any tool-approval prompt that would
     otherwise block on a live human into a denial instead of a hang
-    (there's no attached terminal to approve it in this mode). It does
-    **not** change what the permission *mode* itself allows: a tool
-    already allow-listed by your own Claude Code settings
-    (`~/.claude/settings.json`, a project's `.claude/settings.json`) still
-    runs unattended here exactly as it would in an interactive session. A
-    tool invocation that just hangs (not a permission prompt) is bounded
-    only by `EXEC_TIMEOUT_MS`, the same as everything else.
+    (there's no attached terminal to approve it in this mode).
   - Multi-turn continuity comes from replaying the full `messages` array
     into every turn's prompt, not from CLI-side session state: there's no
     `--session-id`/`--resume`, and no long-lived process kept around
@@ -186,12 +213,20 @@ src/
                         spawns on demand, reused while active, garbage
                         collected on completion/disconnect/timeout.
   sessionErrors.js       Shared SessionConflictError / InvalidProjectPathError.
+  chatTurn.js             The one shared path from a chat-shaped request to
+                        a finished turn: validation (tools/tool_choice/
+                        stop/images), the per-session lock, timeouts,
+                        error classification (auth/model/rate-limit ->
+                        HTTP status), usage mapping, and turnSessions/
+                        turnEvents updates. Every endpoint below runs
+                        through it, so they cannot drift apart.
   routes/
-    chatCompletions.js   POST /v1/chat/completions — validation (including
-                        tools/tool_choice/stop), streaming, usage mapping,
-                        error-type mapping, turnSessions/turnEvents updates
-                        for the dashboard.
-    models.js            GET /v1/models.
+    chatCompletions.js   POST /v1/chat/completions — OpenAI chat wire format.
+    responses.js         POST /v1/responses — OpenAI Responses wire format,
+                        translated to and from the chat shape (stateless).
+    messages.js          POST /v1/messages — Anthropic Messages wire format,
+                        translated the same way.
+    models.js            GET /v1/models, GET /v1/models/{id}.
   ws/
     sessionStream.js      WS /api/session/stream handler: session snapshot +
                         live events on connect, login:* frame handling.
@@ -283,15 +318,15 @@ across container restarts — there's no separate credential step for the
 ```bash
 curl http://127.0.0.1:3000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -H 'X-Session-Id: s1' \
   -d '{
     "model": "opus",
     "messages": [{ "role": "user", "content": "say OK" }]
   }'
 ```
 
-(`X-Session-Id` is the only thing you have to set — see "Session
-identity" just below.)
+(No custom headers are needed: a stock OpenAI client works as is. Add
+`X-Session-Id` to group a conversation's turns — see "Session identity"
+just below.)
 
 ```json
 {
@@ -318,13 +353,14 @@ identity" just below.)
 
 **Session identity**
 
-- `sessionId` is required, as the `X-Session-Id` header (preferred — this
-  keeps the JSON body pure OpenAI wire format, so an off-the-shelf OpenAI
-  SDK with a default header configured needs no payload changes at all)
-  or as a `sessionId` body field (still supported for backward
-  compatibility; a header wins if both are given). This is the only field
-  you have to set — see "Agent sandboxing" just below for why
-  `projectPath` isn't required too.
+- `sessionId` is optional, as the `X-Session-Id` header (preferred — this
+  keeps the JSON body pure OpenAI wire format) or as a `sessionId` body
+  field (a header wins if both are given). Send one to group a
+  conversation's turns under a stable name in the dashboard and to have
+  its requests run one at a time.
+- A request that names no session gets a generated `anon-<uuid>` id of its
+  own, so it never waits on, or is refused because of, another request.
+  Only the 50 most recent generated sessions are kept in the dashboard.
 - `projectPath` (`X-Project-Path` header or body field, same precedence
   rule) is optional. If given, it must be an absolute path that exists and
   is a directory inside the container (400 `invalid_project_path`
@@ -344,11 +380,16 @@ identity" just below.)
 - Every request, unconditionally, gets a corrected system prompt (telling
   the model it's a plain chat/reasoning model via an OpenAI-compatible
   API, not Claude Code working in a project directory) and the CLI's
-  entire built-in tool set disallowed via `--disallowedTools` — confirmed
-  live against a fresh, plugin-free config directory, this exact list:
-  `Task`, `Bash`, `CronCreate`, `CronDelete`, `CronList`, `DesignSync`,
-  `Edit`, `EnterWorktree`, `ExitWorktree`, `ListAgents`, `Monitor`,
-  `NotebookEdit`, `PushNotification`, `Read`, `RemoteTrigger`,
+  entire built-in tool set removed with an empty `--tools ""` list, which
+  also covers any tool a later CLI release adds. `--strict-mcp-config` is
+  passed on every turn too, so MCP servers and plugins configured on the
+  host never load — the only tools a turn can see are the ones the client
+  declared in its own request. A name-by-name `--disallowedTools` list is
+  kept behind that as a second layer: `Task`, `Bash`, `CronCreate`,
+  `CronDelete`, `CronList`, `DesignSync`, `Edit`, `EnterWorktree`,
+  `ExitWorktree`, `Glob`, `Grep`, `ListAgents`, `ListMcpResourcesTool`,
+  `LSP`, `Monitor`, `NotebookEdit`, `PushNotification`, `Read`,
+  `ReadMcpResourceDirTool`, `ReadMcpResourceTool`, `RemoteTrigger`,
   `ReportFindings`, `ScheduleWakeup`, `SendMessage`, `Skill`, `TaskStop`,
   `ToolSearch`, `WebFetch`, `WebSearch`, `Workflow`, `Write`. This exists
   because the underlying CLI still defaults to its real persona and full
@@ -383,7 +424,13 @@ identity" just below.)
   chunk is sent immediately, before the CLI has reported which model
   picked up the turn, so it echoes back whatever alias you requested.
 - Any `role: "system"` messages are joined (`\n\n`-separated) and sent as
-  `--append-system-prompt`.
+  `--system-prompt`, which *replaces* Claude Code's own system prompt
+  rather than adding to it. The host's user and project settings are not
+  loaded either (`--setting-sources ""`), so hooks, output styles and
+  plugins configured for whoever runs the server never reach a request.
+  What the CLI still adds on its own is small (measured at under 700
+  tokens for a one-line system prompt): a one-line agent identity, the
+  working directory and platform, the model name and the date.
 - The entire `messages` array (minus `system`/`developer` entries, handled
   separately above) is replayed into the new turn's prompt, every call —
   every prior `user`/`assistant` message, any `assistant` message's
@@ -423,7 +470,7 @@ falls into one of four buckets:
 
 | Supported & mapped | Accepted, silently ignored | Mapped to a real CLI flag | Rejected (400) |
 |---|---|---|---|
-| `model`, `messages`, `stream`, `stream_options.include_usage`, `tools`, `tool_choice` (all four forms), `stop` | `temperature`, `top_p`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `seed`, `user`/`prompt_cache_key`, `metadata`, `store`, `service_tier`, `prediction`, `moderation`, `parallel_tool_calls`, `safety_identifier`, `max_tokens`/`max_completion_tokens`, `modalities: ["text"]`, `logprobs: false` | `reasoning_effort`, `response_format`, `tools`, `tool_choice`, `stop` (each explained below) | `functions`, `function_call`, `n > 1`, `logprobs: true`, `top_logprobs`, `modalities` containing anything other than `"text"`, `audio` |
+| `model`, `messages` (text and `image_url` parts), `stream`, `stream_options.include_usage`, `tools`, `tool_choice` (all four forms), `stop` | `temperature`, `top_p`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `seed`, `user`/`prompt_cache_key`, `metadata`, `store`, `service_tier`, `prediction`, `moderation`, `parallel_tool_calls`, `safety_identifier`, `max_tokens`/`max_completion_tokens`, `modalities: ["text"]`, `logprobs: false`, `top_logprobs`, `audio` (each only has an effect together with a `logprobs: true` / audio `modalities` request, which is rejected) | `reasoning_effort`, `response_format`, `tools`, `tool_choice`, `stop` (each explained below) | `functions`, `function_call`, `n > 1`, `logprobs: true`, `modalities` containing anything other than `"text"`, content parts other than text and `image_url` (audio, files) |
 
 **Why `logprobs`/`modalities` are conditionally rejected, not just ignored**:
 both default to the CLI's actual behavior (no logprobs, text-only), so the
@@ -444,18 +491,30 @@ ignored rather than rejected, to match how the other sampling knobs are
 treated.
 
 **`reasoning_effort` → `--effort`**: the CLI genuinely has an equivalent
-(`--effort <low|medium|high|xhigh|max>`). Only those five values are
-accepted; OpenAI's `"none"`/`"minimal"` have no CLI equivalent and are
-rejected with 400 rather than silently clamped to the nearest supported
-level.
+(`--effort <low|medium|high|xhigh|max>`). OpenAI's `"none"` and
+`"minimal"` have no CLI level of their own and are mapped to `low`, the
+closest one — newer OpenAI SDKs send them by default, so rejecting them
+failed otherwise-valid requests. Any other value is a 400.
+
+**Images**: an `image_url` part on a user message works with a base64
+data URI (`image/png`, `image/jpeg`, `image/gif`, `image/webp`) or an
+`http(s)` URL. The CLI takes one user turn per request, so images from
+every turn of the history are attached to that single turn, with numbered
+`[image N]` markers left in the transcript where each one appeared. A URL
+is passed through for Anthropic to fetch — DevBridge never fetches a
+client-named URL itself — and Anthropic refuses sites whose `robots.txt`
+disallows it (a `400`); base64 always works.
 
 **`response_format` → `--json-schema`**: only the `json_schema` variant
 maps to anything real — the CLI's `--json-schema <schema>` flag is actually
 enforced (verified live: a request with a schema requiring a specific field
 gets back content that validates against it). `"text"` (the default) and
-`"json_object"` are no-ops; OpenAI itself only weakly enforces
-`json_object` too ("the model must be told to produce JSON in a system or
-user message"), so nothing is lost by not enforcing it here either.
+is a no-op. `"json_object"` has no schema to enforce, so it is handled by
+instruction: the model is told to answer with a single JSON object, and a
+markdown code fence wrapped around the reply is removed so a client's
+`JSON.parse` accepts it. It is not validated — use `json_schema` when the
+shape matters. With `stream: true`, either kind of structured response
+arrives as a single content chunk at the end, not token by token.
 `response_format.json_schema` without a `schema` field is a 400.
 
 **How `tools` actually works: an MCP bridge, not an agent-executes
@@ -554,9 +613,28 @@ available before truncating.
 
 **Errors**
 
-- A turn the assistant itself ends in an error (a denied tool call it
-  can't recover from, etc.) comes back as `500 {"error": {"type":
-  "assistant_error"}}` rather than a `200` with made-up content.
+Every error, on every `/v1` endpoint, is OpenAI's error object —
+`{"error": {"message", "type", "param", "code"}}` — including an unknown
+URL, a body that isn't valid JSON, and a body over `BODY_LIMIT`. There is
+no HTML error page.
+
+A turn that fails upstream is mapped from the CLI's own failure reason to
+the status an OpenAI client expects:
+
+| Cause | Status | `type` | `code` | Retried by SDKs? |
+|---|---|---|---|---|
+| Server isn't signed in to Claude | `401` | `authentication_error` | `not_signed_in` | no |
+| Model name the account can't use | `404` | `invalid_request_error` | `model_not_found` (`param: "model"`) | no |
+| Subscription rate limit reached | `429` | `rate_limit_error` | `rate_limit_exceeded` | yes, with `Retry-After` when the reset time is known |
+| Out of quota / billing | `429` | `insufficient_quota` | `insufficient_quota` | no |
+| Anthropic overloaded | `503` | `server_error` | `overloaded` | yes |
+| Upstream rejected the request (e.g. an image URL it couldn't fetch) | `400` | `invalid_request_error` | — | no |
+| Any other turn-level failure | `500` | `assistant_error` | the CLI's reason, if it gave one | no |
+
+Only the signed-out and unknown-model rows were reproduced live; the
+rate-limit, quota and overload rows follow the same CLI field but were not
+triggered in testing.
+
 - A turn that doesn't finish within `EXEC_TIMEOUT_MS` comes back as `504
   {"error": {"type": "timeout"}}` and the CLI process is killed (SIGTERM,
   escalating to SIGKILL after a grace period if it doesn't exit).
@@ -565,14 +643,60 @@ available before truncating.
   a given `sessionId`'s turns are serialized, one at a time; different
   `sessionId`s run fully concurrently (see
   [Known limitations](#known-limitations) for what bounds that).
-- Error responses use OpenAI's generic type names where one exists
-  (`invalid_request_error`, `server_error`) and proxy-specific ones where
-  it doesn't (`invalid_project_path`, `session_conflict`, `session_busy`,
-  `timeout`, `assistant_error`).
-- `invalid_request_error`, `invalid_project_path`, `session_conflict`, and
-  `assistant_error` responses set `x-should-retry: false` (retrying
-  `assistant_error` in particular could re-run a turn that already
-  executed side-effecting tools); `session_busy` sets `Retry-After`.
+- Proxy-specific types are used where OpenAI has no equivalent
+  (`invalid_project_path`, `session_conflict`, `session_busy`, `timeout`,
+  `assistant_error`).
+- "Not retried" responses set `x-should-retry: false` (retrying
+  `assistant_error` in particular could re-run a turn that already did
+  work).
+- Once a streaming response has started, a failure can no longer change
+  the HTTP status; it arrives as an error chunk in the stream instead.
+
+### `POST /v1/responses`
+
+OpenAI's Responses API, which newer OpenAI SDKs and agent frameworks call
+by default (`client.responses.create(...)`, the Vercel AI SDK's
+`openai('model')`, the OpenAI Agents SDK). It is the same turn as chat
+completions behind a second wire format.
+
+```bash
+curl http://127.0.0.1:3000/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{ "model": "sonnet", "instructions": "Answer in one word.", "input": "Capital of France?" }'
+```
+
+- **Supported:** string or item-array `input` (messages with
+  `input_text`/`output_text`/`input_image` parts, `function_call`,
+  `function_call_output`), `instructions`, function `tools` and
+  `tool_choice`, `text.format` (`json_schema`, `json_object`),
+  `reasoning.effort`, and `stream: true` with the documented event
+  sequence (`response.created` … `response.output_text.delta` …
+  `response.function_call_arguments.delta` … `response.completed`).
+- **Stateless only.** There is no server-side response store, so
+  `previous_response_id`, `conversation`, `item_reference` items and
+  `background: true` are a `400`: send the full conversation in `input`,
+  as the SDKs do when `store` is off.
+- **No built-in tools.** `web_search`, `file_search`, `code_interpreter`
+  and `computer_use` tool types are a `400`; only function tools exist.
+- Reasoning items are not returned, and ones replayed in `input` are
+  ignored.
+
+### `POST /v1/messages`
+
+Anthropic's Messages API, for clients built on the Anthropic SDK (point
+its `baseURL` at DevBridge; the `x-api-key` it sends is ignored).
+
+- **Supported:** `system`, text / `image` / `tool_use` / `tool_result`
+  content blocks, client-defined `tools` and `tool_choice`,
+  `stop_sequences`, `output_config.format` (`json_schema`),
+  `output_config.effort`, and `stream: true` (`message_start`,
+  `content_block_*`, `message_delta`, `message_stop`).
+- **Not surfaced:** extended thinking — replies carry `text` and
+  `tool_use` blocks only. `max_tokens` is accepted and ignored, as on the
+  other endpoints. Anthropic's server-run tools and `document` blocks are
+  a `400`. `/v1/messages/count_tokens` does not exist.
+- Errors use Anthropic's shape (`{"type": "error", "error": {"type",
+  "message"}}`) with the same statuses as the table above.
 
 ### `GET /v1/models`
 
@@ -581,6 +705,15 @@ Lists the model aliases the CLI itself exposes (`opus`, `sonnet`, `haiku`,
 tools call this to populate a model picker; the response shape
 (`{"object": "list", "data": [{"id", "object": "model", "created",
 "owned_by"}]}`) matches OpenAI's own `GET /v1/models`.
+`GET /v1/models/{id}` returns one of them, or a `404` `model_not_found`.
+
+### `GET /api/limits`
+
+`{"rate_limit": ...}` — the signed-in plan's usage windows (utilization,
+reset time, status) as the CLI last reported them, or `null` before the
+first turn. The CLI only reports alongside a turn, so this is "as of the
+most recent request", not a live meter. The dashboard's **Plan usage**
+panel shows the same reading.
 
 ### Using with LiteLLM and other OpenAI-compatible gateways
 
@@ -638,6 +771,12 @@ DevBridge directly. Two things to get right:
   Scaling past one host means running more containers behind a load
   balancer that routes a given `sessionId` consistently to the same one —
   there's no shared state across replicas to make that automatic.
+- `/v1/responses` is stateless (no `previous_response_id`), and
+  `/v1/messages` does not return thinking blocks — see each endpoint's
+  section above.
+- An image given by URL is fetched by Anthropic, not by DevBridge, and
+  was refused for both public URLs tried in testing (`robots.txt`); send
+  base64 when it has to work.
 - `usage` on a `stop`-triggered turn is necessarily partial — see
   the `stop` field's own description above for why.
 
@@ -660,6 +799,8 @@ session:
 ```json
 { "type": "session:update", "session": { "...same shape as above" } }
 { "type": "session:delta", "sessionId": "string", "text": "assistant text chunk" }
+{ "type": "session:remove", "sessionId": "string" }
+{ "type": "limits:update", "rateLimit": { "status", "resetsAt", "unifiedWindows": { "seven_day": { "utilization", "resetsAt", "status" } } } }
 { "type": "login:output", "data": "raw PTY output chunk" }
 { "type": "error", "data": "string" }
 ```
@@ -720,8 +861,9 @@ console.log(choices[0].message.content)
 
 ### Vercel AI SDK
 
-Gotcha: the bare `openai('model-id')` provider targets OpenAI's Responses
-API even with a custom `baseURL` — use `createOpenAICompatible()` instead:
+Both provider helpers work. `createOpenAICompatible()` speaks Chat
+Completions; the default `openai('model-id')` from `@ai-sdk/openai` speaks
+the Responses API, which DevBridge serves at `/v1/responses`:
 
 ```js
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
@@ -811,8 +953,8 @@ writer = Agent(role="...", goal="...", backstory="...", llm=llm)
 ### OpenClaw
 
 Not a script — a config patch registering DevBridge as a custom model
-provider in the [OpenClaw](https://docs.openclaw.ai) gateway. Gotcha: its
-adapter doesn't send `X-Session-Id` by default, which DevBridge requires:
+provider in the [OpenClaw](https://docs.openclaw.ai) gateway. Its
+adapter sends no `X-Session-Id`; add one (optional) to group its calls in the dashboard:
 
 ```json5
 devbridge: {

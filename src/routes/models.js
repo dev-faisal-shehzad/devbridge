@@ -16,5 +16,14 @@ export function createModelsRouter() {
     })
   })
 
+  router.get('/v1/models/:id', (req, res) => {
+    if (!MODEL_ALIASES.includes(req.params.id)) {
+      return res.status(404).json({
+        error: { message: `The model '${req.params.id}' does not exist. Available: ${MODEL_ALIASES.join(', ')}`, type: 'invalid_request_error', param: 'model', code: 'model_not_found' },
+      })
+    }
+    res.json({ id: req.params.id, object: 'model', created, owned_by: 'anthropic' })
+  })
+
   return router
 }

@@ -23,16 +23,16 @@ Then try a real turn through it:
 openclaw agent --local --model devbridge/sonnet --message "Reply with exactly one word: OK"
 ```
 
-## The gotcha: OpenClaw doesn't send `X-Session-Id` by default
+## Optional: a stable session id
 
-DevBridge requires `X-Session-Id` on every request (400
-`invalid_request_error` otherwise) — but OpenClaw's generic
-`openai-completions` adapter has no idea DevBridge needs this. Without it,
-the very first call fails with `sessionId is required, as the
-X-Session-Id header or a body field`.
+OpenClaw's generic `openai-completions` adapter sends no `X-Session-Id`.
+DevBridge no longer needs one — each request then runs under a generated
+session of its own — but every call shows up as a separate `anon-…` row in
+the DevBridge dashboard.
 
-The fix is the provider's own static `headers` field, which OpenClaw sends
-on every request to that provider:
+To group them under one name, use the provider's own static `headers`
+field, which OpenClaw sends on every request to that provider:
+
 
 ```json5
 devbridge: {
@@ -44,12 +44,11 @@ devbridge: {
 }
 ```
 
-A single fixed session id is fine for a single-user local setup like
-this — DevBridge only needs it to be stable for one logical conversation,
-not globally unique. If you want OpenClaw's different chats to map to
-separate DevBridge sessions (so they don't serialize behind each other —
-see "Known limitations" in the main README), give each provider entry, or
-each agent's model override, its own `X-Session-Id` value.
+Requests that share a session id run one at a time (a second one sent
+while the first is in flight gets a `503` with `Retry-After`). If
+OpenClaw's different chats should run concurrently, give each provider
+entry, or each agent's model override, its own `X-Session-Id` value — or
+leave the header out.
 
 ## Referencing the model
 

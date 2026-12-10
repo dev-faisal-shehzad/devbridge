@@ -12,13 +12,14 @@ describe('loadConfig', () => {
       readinessTimeoutMs: 5000,
       readinessSettleMs: 250,
       trustedHosts: [],
+      bodyLimit: '25mb',
     })
   })
 
   it('overrides defaults from the given env object', () => {
     const cfg = loadConfig({
       PORT: '4000', HOST: '0.0.0.0', CLAUDE_CONFIG_DIR: '/x', EXEC_TIMEOUT_MS: '5000',
-      READINESS_TIMEOUT_MS: '9000', READINESS_SETTLE_MS: '400', TRUSTED_HOSTS: 'litellm:4000,gateway',
+      READINESS_TIMEOUT_MS: '9000', READINESS_SETTLE_MS: '400', TRUSTED_HOSTS: 'litellm:4000,gateway', BODY_LIMIT: '2mb',
     })
     expect(cfg).toEqual({
       port: 4000,
@@ -28,6 +29,7 @@ describe('loadConfig', () => {
       readinessTimeoutMs: 9000,
       readinessSettleMs: 400,
       trustedHosts: ['litellm:4000', 'gateway'],
+      bodyLimit: '2mb',
     })
   })
 

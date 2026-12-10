@@ -20,4 +20,16 @@ describe('GET /v1/models', () => {
     )
     expect(res.body.data.every((m) => typeof m.created === 'number')).toBe(true)
   })
+
+  it('retrieves a single model by alias, and answers an unknown one with an OpenAI-shaped 404', async () => {
+    const app = express()
+    app.use(createModelsRouter())
+    const found = await request(app).get('/v1/models/sonnet')
+    expect(found.status).toBe(200)
+    expect(found.body).toEqual(expect.objectContaining({ id: 'sonnet', object: 'model', owned_by: 'anthropic' }))
+
+    const missing = await request(app).get('/v1/models/gpt-4o')
+    expect(missing.status).toBe(404)
+    expect(missing.body.error).toEqual(expect.objectContaining({ type: 'invalid_request_error', code: 'model_not_found', param: 'model' }))
+  })
 })

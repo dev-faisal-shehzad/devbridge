@@ -21,6 +21,7 @@ const DEFAULT_MODE_DISALLOWED_TOOLS = [
   'EnterWorktree', 'ExitWorktree', 'ListAgents', 'Monitor', 'NotebookEdit',
   'PushNotification', 'Read', 'RemoteTrigger', 'ReportFindings', 'ScheduleWakeup',
   'SendMessage', 'Skill', 'TaskStop', 'ToolSearch', 'WebFetch', 'WebSearch', 'Workflow', 'Write',
+  'Glob', 'Grep', 'LSP', 'ListMcpResourcesTool', 'ReadMcpResourceDirTool', 'ReadMcpResourceTool',
 ]
 
 const CORRECTIVE_SYSTEM_PROMPT =
@@ -54,7 +55,7 @@ function spawnEnv() {
   return rest
 }
 
-function buildArgs({ model, systemPrompt, effort, jsonSchema, mcpConfigPath, allowedToolNames, requireToolUse, forcedToolName }) {
+function buildArgs({ model, systemPrompt, effort, jsonSchema, mcpConfigPath, allowedToolNames, requireToolUse, forcedToolName, structuredInput }) {
   const args = [
     '-p',
     '--output-format',
@@ -63,7 +64,21 @@ function buildArgs({ model, systemPrompt, effort, jsonSchema, mcpConfigPath, all
     '--verbose',
     '--permission-prompts',
     'none',
+    // The actual lockdown. An empty --tools list removes every built-in
+    // tool, including ones a future CLI release adds, which a name-by-name
+    // disallow list cannot do (Glob and Grep were reachable through this
+    // server on CLI 2.1.323 for exactly that reason). --strict-mcp-config
+    // keeps the host's own configured MCP servers and plugins out of every
+    // turn, so the only tools a turn can ever see are the client-declared
+    // ones passed via --mcp-config below. --tools is variadic: it must be
+    // followed by another flag, never by a positional value.
+    '--tools',
+    '',
+    '--strict-mcp-config',
   ]
+  // Plain text on stdin cannot carry an image; the CLI's JSON input format
+  // takes the same user message as structured content blocks instead.
+  if (structuredInput) args.push('--input-format', 'stream-json')
   if (model) args.push('--model', model)
 
   const promptParts = [CORRECTIVE_SYSTEM_PROMPT]
@@ -81,7 +96,15 @@ function buildArgs({ model, systemPrompt, effort, jsonSchema, mcpConfigPath, all
     )
   }
   const finalSystemPrompt = promptParts.length > 0 ? promptParts.join('\n\n') : undefined
-  if (finalSystemPrompt) args.push('--append-system-prompt', finalSystemPrompt)
+  // --system-prompt replaces Claude Code's own system prompt; appending to
+  // it left several thousand tokens of coding-agent instructions in front
+  // of every request, so answers were not what the same messages would get
+  // from the model directly. --setting-sources "" additionally keeps the
+  // host's user/project settings out: without it, hooks, output styles and
+  // plugins configured for whoever runs this server were injected into
+  // every caller's context (their private notes included).
+  if (finalSystemPrompt) args.push('--system-prompt', finalSystemPrompt)
+  args.push('--setting-sources', '')
 
   if (effort) args.push('--effort', effort)
   if (jsonSchema) args.push('--json-schema', JSON.stringify(jsonSchema))
@@ -89,9 +112,11 @@ function buildArgs({ model, systemPrompt, effort, jsonSchema, mcpConfigPath, all
     const effectiveAllowedToolNames = forcedToolName
       ? allowedToolNames.filter((name) => name === `${MCP_PREFIX}${forcedToolName}`)
       : allowedToolNames
-    args.push('--mcp-config', mcpConfigPath, '--strict-mcp-config', '--allowedTools', ...effectiveAllowedToolNames)
+    args.push('--mcp-config', mcpConfigPath, '--allowedTools', ...effectiveAllowedToolNames)
   }
 
+  // Defense in depth behind --tools "" above, for a CLI build that ignores
+  // or changes that flag.
   // The full default disallow list (always applied — see the comment on
   // DEFAULT_MODE_DISALLOWED_TOOLS) already includes Task, which also
   // covers the narrower tools-bearing-turn mitigation this project used to
@@ -139,7 +164,7 @@ function signalProcessGroup(child, signal) {
 
 export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, createMcpBridge = realCreateMcpBridge } = {}) {
   return {
-    runTurn({ content, projectPath, model, systemPrompt, effort, jsonSchema, tools, stopSequences = [], requireToolUse, forcedToolName, onDelta, onToolCallDelta }) {
+    runTurn({ content, images = [], projectPath, model, systemPrompt, effort, jsonSchema, tools, stopSequences = [], requireToolUse, forcedToolName, onDelta, onToolCallDelta, onRateLimit }) {
       let mcpConfigPath = null
       let allowedToolNames = []
       let cleanupMcpBridge = null
@@ -150,7 +175,8 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
         cleanupMcpBridge = bridge.cleanup
       }
 
-      const args = buildArgs({ model, systemPrompt, effort, jsonSchema, mcpConfigPath, allowedToolNames, requireToolUse, forcedToolName })
+      const structuredInput = images.length > 0
+      const args = buildArgs({ model, systemPrompt, effort, jsonSchema, mcpConfigPath, allowedToolNames, requireToolUse, forcedToolName, structuredInput })
 
       let child
       try {
@@ -170,6 +196,7 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
       let exited = false
       let capturedModel = null
       let capturedUsage = null
+      let capturedErrorKind = null
 
       child.on('close', () => {
         exited = true
@@ -311,8 +338,23 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
             return
           }
 
+          // Why a failed turn failed, in the CLI's own words (e.g.
+          // "authentication_failed", "model_not_found", "rate_limit") — the
+          // result line only says that it failed.
+          if (event.type === 'assistant' && typeof event.error === 'string') {
+            capturedErrorKind = event.error
+            return
+          }
+
+          if (event.type === 'rate_limit_event' && event.rate_limit_info) {
+            onRateLimit?.(event.rate_limit_info)
+            return
+          }
+
           if (event.type === 'result') {
             settleResolve({
+              errorKind: capturedErrorKind,
+              apiErrorStatus: event.api_error_status ?? null,
               text: event.result ?? '',
               usage: event.usage ?? null,
               totalCostUsd: event.total_cost_usd ?? null,
@@ -367,7 +409,15 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
         })
       })
 
-      child.stdin.write(content)
+      if (structuredInput) {
+        // Exactly one user line: the CLI runs every user line it reads as a
+        // turn of its own, so the whole history stays in this one message
+        // (as the transcript text) with the images attached after it.
+        const blocks = [{ type: 'text', text: content }, ...images.map((source) => ({ type: 'image', source }))]
+        child.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: blocks } })}\n`)
+      } else {
+        child.stdin.write(content)
+      }
       child.stdin.end()
 
       return {

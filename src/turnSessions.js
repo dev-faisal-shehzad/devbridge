@@ -69,6 +69,12 @@ export function createTurnSessions(statFn = fs.statSync, events = createTurnEven
       publishUpdate(session)
       return session
     },
+    // Drops a session nobody will address again (an auto-generated id for
+    // a request that named none), so the store cannot grow without bound.
+    remove(sessionId) {
+      if (!sessions.delete(sessionId)) return
+      events.publish({ type: 'session:remove', sessionId })
+    },
     setClaudeSessionId(sessionId, claudeSessionId) {
       const session = sessions.get(sessionId)
       if (!session) return
