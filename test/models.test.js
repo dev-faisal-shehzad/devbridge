@@ -21,14 +21,23 @@ describe('GET /v1/models', () => {
     expect(res.body.data.every((m) => typeof m.created === 'number')).toBe(true)
   })
 
-  it('retrieves a single model by alias, and answers an unknown one with an OpenAI-shaped 404', async () => {
+  it('also advertises the current full model ids, since any name the CLI accepts works', async () => {
     const app = express()
     app.use(createModelsRouter())
-    const found = await request(app).get('/v1/models/sonnet')
-    expect(found.status).toBe(200)
-    expect(found.body).toEqual(expect.objectContaining({ id: 'sonnet', object: 'model', owned_by: 'anthropic' }))
+    const ids = (await request(app).get('/v1/models')).body.data.map((m) => m.id)
+    expect(ids).toEqual(expect.arrayContaining(['fable', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2']))
+    expect(new Set(ids).size).toBe(ids.length)
+  })
 
-    const missing = await request(app).get('/v1/models/gpt-4o')
+  it('retrieves any well-formed model name, listed or not, and 404s only a malformed one', async () => {
+    const app = express()
+    app.use(createModelsRouter())
+    for (const id of ['sonnet', 'claude-sonnet-5-5', 'opusplan', 'some-future-model-9']) {
+      const found = await request(app).get(`/v1/models/${id}`)
+      expect(found.status).toBe(200)
+      expect(found.body).toEqual(expect.objectContaining({ id, object: 'model', owned_by: 'anthropic' }))
+    }
+    const missing = await request(app).get('/v1/models/not%20a%20model!')
     expect(missing.status).toBe(404)
     expect(missing.body.error).toEqual(expect.objectContaining({ type: 'invalid_request_error', code: 'model_not_found', param: 'model' }))
   })

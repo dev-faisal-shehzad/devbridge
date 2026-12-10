@@ -23,15 +23,15 @@ own dependency tree.
    ```
    It binds to `http://127.0.0.1:3000` by default.
 2. **Sign in once**, if you haven't already: open `http://127.0.0.1:3000/`
-   in a browser and click **Sign In** (see "Signing in" in the main
-   [README](../README.md#signing-in-login-flow)). This is the CLI's own
+   in a browser and click **Sign In** (see "Quick start" in the main
+   [README](../README.md#quick-start)). This is the CLI's own
    `/login` flow — DevBridge has no credentials of its own.
 3. Each example defaults to `http://127.0.0.1:3000`. Point it elsewhere with
    the `DEVBRIDGE_URL` environment variable, e.g.
    `DEVBRIDGE_URL=http://127.0.0.1:3002 npm start`.
 
 Every example sends a fixed `X-Session-Id`. It is optional — it groups a
-conversation's turns in the dashboard (see "Session identity" in the main
-README). Change it,
+conversation's turns in the dashboard (see "API" in the main
+[README](../README.md#api)). Change it,
 or generate one per real conversation, the same way you would against the
 real OpenAI API.
