@@ -112,6 +112,7 @@ export function responsesToChat(body) {
   else if (format !== undefined && format !== null && format.type !== 'text') return invalid('text.format.type must be one of text, json_object, json_schema', 'text.format')
 
   if (body.reasoning?.effort !== undefined && body.reasoning.effort !== null) chat.reasoning_effort = body.reasoning.effort
+  if (body.max_output_tokens !== undefined && body.max_output_tokens !== null) chat.max_completion_tokens = body.max_output_tokens
 
   return { chat }
 }

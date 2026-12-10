@@ -129,6 +129,7 @@ export function messagesToChat(body) {
   else if (format !== undefined && format !== null) return invalid('output_config.format.type must be "json_schema"', 'output_config.format')
 
   if (body.output_config?.effort !== undefined && body.output_config.effort !== null) chat.reasoning_effort = body.output_config.effort
+  if (body.max_tokens !== undefined && body.max_tokens !== null) chat.max_tokens = body.max_tokens
 
   return { chat }
 }

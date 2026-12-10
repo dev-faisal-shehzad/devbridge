@@ -50,12 +50,15 @@ const CORRECTIVE_SYSTEM_PROMPT =
 // message history into every turn's prompt (see historySerializer.js),
 // matching the real OpenAI API's statelessness instead of relying on
 // CLI-side session state.
-function spawnEnv() {
+// max_tokens has no CLI flag, but the CLI reads this variable when it
+// starts, and every turn is its own process, so it can be set per request.
+function spawnEnv({ maxOutputTokens } = {}) {
   const { ANTHROPIC_API_KEY, ...rest } = process.env
+  if (maxOutputTokens) rest.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(maxOutputTokens)
   return rest
 }
 
-function buildArgs({ model, systemPrompt, effort, jsonSchema, mcpConfigPath, allowedToolNames, requireToolUse, forcedToolName, structuredInput }) {
+function buildArgs({ model, systemPrompt, extraInstruction, effort, jsonSchema, mcpConfigPath, allowedToolNames, requireToolUse, forcedToolName, structuredInput }) {
   const args = [
     '-p',
     '--output-format',
@@ -75,14 +78,20 @@ function buildArgs({ model, systemPrompt, effort, jsonSchema, mcpConfigPath, all
     '--tools',
     '',
     '--strict-mcp-config',
+    // Without this the CLI saves every turn as a session transcript under
+    // its config directory. Nothing here resumes a session, and a prompt
+    // can carry a caller's data, so nothing is kept on disk.
+    '--no-session-persistence',
   ]
   // Plain text on stdin cannot carry an image; the CLI's JSON input format
   // takes the same user message as structured content blocks instead.
   if (structuredInput) args.push('--input-format', 'stream-json')
   if (model) args.push('--model', model)
 
-  const promptParts = [CORRECTIVE_SYSTEM_PROMPT]
-  if (systemPrompt) promptParts.push(systemPrompt)
+  // A client that sends its own system prompt gets exactly that prompt:
+  // the corrective line is only a stand-in for a request that sent none.
+  const promptParts = [systemPrompt || CORRECTIVE_SYSTEM_PROMPT]
+  if (extraInstruction) promptParts.push(extraInstruction)
   if (requireToolUse) {
     // Best-effort only — there's no CLI flag that forces a tool call the
     // way OpenAI's real tool_choice: "required" guarantees one. A forced
@@ -91,7 +100,7 @@ function buildArgs({ model, systemPrompt, effort, jsonSchema, mcpConfigPath, all
     // neither is a hard guarantee; documented as such in the README.
     promptParts.push(
       forcedToolName
-        ? `You must call the "${forcedToolName}" tool in this turn — one of the client-declared tools available to you, not your own built-in tools. Do not respond with only text.`
+        ? `You must call the "${MCP_PREFIX}${forcedToolName}" tool in this turn — one of the client-declared tools available to you, not your own built-in tools. Do not respond with only text.`
         : 'You must call one of the client-declared tools available to you in this turn — not your own built-in tools. Do not respond with only text.'
     )
   }
@@ -164,7 +173,7 @@ function signalProcessGroup(child, signal) {
 
 export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, createMcpBridge = realCreateMcpBridge } = {}) {
   return {
-    runTurn({ content, images = [], projectPath, model, systemPrompt, effort, jsonSchema, tools, stopSequences = [], requireToolUse, forcedToolName, onDelta, onToolCallDelta, onRateLimit }) {
+    runTurn({ content, images = [], projectPath, model, systemPrompt, extraInstruction, maxOutputTokens, effort, jsonSchema, tools, stopSequences = [], requireToolUse, forcedToolName, onDelta, onToolCallDelta, onRateLimit }) {
       let mcpConfigPath = null
       let allowedToolNames = []
       let cleanupMcpBridge = null
@@ -176,11 +185,11 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
       }
 
       const structuredInput = images.length > 0
-      const args = buildArgs({ model, systemPrompt, effort, jsonSchema, mcpConfigPath, allowedToolNames, requireToolUse, forcedToolName, structuredInput })
+      const args = buildArgs({ model, systemPrompt, extraInstruction, effort, jsonSchema, mcpConfigPath, allowedToolNames, requireToolUse, forcedToolName, structuredInput })
 
       let child
       try {
-        child = spawnFn('claude', args, { cwd: projectPath, env: spawnEnv(), detached: true })
+        child = spawnFn('claude', args, { cwd: projectPath, env: spawnEnv({ maxOutputTokens }), detached: true })
       } catch (err) {
         // A synchronous spawn() throw (e.g. ERR_INVALID_ARG_VALUE from a
         // stray NUL byte that slipped past route-level validation, E2BIG)
@@ -320,6 +329,27 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
             return
           }
 
+          // Left alone, the CLI answers a response that hit the output cap
+          // by asking the model to continue (again and again), so the cap
+          // would not cap anything. The turn ends here instead, with what
+          // was written so far — what the real API returns for max_tokens.
+          if (maxOutputTokens && event.type === 'stream_event' && event.event?.type === 'message_delta' && event.event.delta?.stop_reason === 'max_tokens') {
+            const toolCalls = [...currentBlocks.values()].map((b) => ({ index: b.ordinal, id: b.id, name: b.name, arguments: b.argsBuf }))
+            settleResolve({
+              text: currentText,
+              usage: { ...capturedUsage, ...event.event.usage },
+              totalCostUsd: null,
+              claudeSessionId: null,
+              isError: false,
+              stopReason: 'max_tokens',
+              subtype: null,
+              model: capturedModel,
+              ...(toolCalls.length ? { toolCalls } : {}),
+            })
+            killNow()
+            return
+          }
+
           if (event.type === 'stream_event' && event.event?.type === 'message_delta' && event.event.delta?.stop_reason === 'tool_use') {
             if (currentBlocks.size === 0) return
             const toolCalls = [...currentBlocks.values()].map((b) => ({ index: b.ordinal, id: b.id, name: b.name, arguments: b.argsBuf }))
@@ -364,6 +394,12 @@ export function createClaudeCliRunner(spawnFn = spawn, { killGraceMs = 5000, cre
               subtype: event.subtype ?? null,
               model: capturedModel,
             })
+            // The turn is over, but the CLI takes most of a second more to
+            // exit on its own (measured ~0.85s), and the session's lock is
+            // held until it does — long enough for a client's immediate
+            // follow-up on the same session to be refused as busy. Nothing
+            // is left for it to do (no transcript is saved), so end it now.
+            killNow()
           }
         }
 

@@ -279,9 +279,20 @@ export function validateRequest(body, sessionId, projectPath) {
 
   const activeTools = body.tool_choice === 'none' || !Array.isArray(body.tools) || body.tools.length === 0 ? null : body.tools
 
-  const finalSystemPrompt = jsonObject ? [systemPrompt, JSON_OBJECT_INSTRUCTION].filter(Boolean).join('\n\n') : systemPrompt
+  // max_tokens (and its newer name) caps one response's output, reasoning
+  // included, exactly as on the real API.
+  let maxOutputTokens
+  const requestedMax = body.max_completion_tokens ?? body.max_tokens
+  if (requestedMax !== undefined && requestedMax !== null) {
+    if (!Number.isInteger(requestedMax) || requestedMax < 1) {
+      return { error: 'max_tokens / max_completion_tokens must be a positive integer', param: body.max_completion_tokens != null ? 'max_completion_tokens' : 'max_tokens' }
+    }
+    maxOutputTokens = requestedMax
+  }
 
-  return { content, images, systemPrompt: finalSystemPrompt, effort, jsonSchema, jsonObject, tools: activeTools, requireToolUse, forcedToolName, stopSequences }
+  const extraInstruction = jsonObject ? JSON_OBJECT_INSTRUCTION : undefined
+
+  return { content, images, systemPrompt, extraInstruction, maxOutputTokens, effort, jsonSchema, jsonObject, tools: activeTools, requireToolUse, forcedToolName, stopSequences }
 }
 
 // Claude Code's own usage accounting splits input tokens into a fresh
@@ -407,7 +418,7 @@ export function createChatTurns({ sessions, runner, timeoutMs, events, maxAnonym
     if (anonymous) anonymousSessionIds.push(sessionId)
 
     const { model } = body
-    const { content, images, systemPrompt, effort, jsonSchema, jsonObject, tools, requireToolUse, forcedToolName, stopSequences } = validation
+    const { content, images, systemPrompt, extraInstruction, maxOutputTokens, effort, jsonSchema, jsonObject, tools, requireToolUse, forcedToolName, stopSequences } = validation
     // Structured answers are delivered whole, once the turn has ended:
     // json_schema output never arrives as text deltas at all (see below),
     // and json_object output may need a code fence removed first.
@@ -425,6 +436,8 @@ export function createChatTurns({ sessions, runner, timeoutMs, events, maxAnonym
         projectPath,
         model,
         systemPrompt,
+        extraInstruction,
+        maxOutputTokens,
         effort,
         jsonSchema,
         tools,

@@ -978,13 +978,44 @@ describe('POST /v1/chat/completions', () => {
       expect(res.body.error.type).toBe('invalid_request_error')
     })
 
+    it('passes max_tokens / max_completion_tokens to the runner as the output cap, the newer name winning', async () => {
+      for (const [fields, expected] of [[{ max_tokens: 100 }, 100], [{ max_completion_tokens: 50 }, 50], [{ max_tokens: 100, max_completion_tokens: 50 }, 50], [{}, undefined]]) {
+        const runner = fakeRunner()
+        const { app } = appWith(runner)
+        const reqPromise = request(app).post('/v1/chat/completions').send({ sessionId: 's1', ...fields, messages: [{ role: 'user', content: 'hi' }] }).then((r) => r)
+        await waitForPending(runner)
+        expect(runner.pending[0].opts.maxOutputTokens).toBe(expected)
+        runner.pending[0].resolve(outcome())
+        await reqPromise
+      }
+    })
+
+    it('reports a turn cut off by the output cap as finish_reason length, with the partial text', async () => {
+      const runner = fakeRunner()
+      const { app } = appWith(runner)
+      const reqPromise = request(app).post('/v1/chat/completions').send({ sessionId: 's1', max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] }).then((r) => r)
+      await waitForPending(runner)
+      runner.pending[0].resolve(outcome({ text: 'Rivers are', stopReason: 'max_tokens' }))
+      const res = await reqPromise
+      expect(res.body.choices[0].finish_reason).toBe('length')
+      expect(res.body.choices[0].message.content).toBe('Rivers are')
+    })
+
+    it.each([0, -5, 1.5, '100'])('rejects max_tokens %j with a 400 naming the parameter', async (value) => {
+      const runner = fakeRunner()
+      const { app } = appWith(runner)
+      const res = await request(app).post('/v1/chat/completions').send({ sessionId: 's1', max_tokens: value, messages: [{ role: 'user', content: 'hi' }] })
+      expect(res.status).toBe(400)
+      expect(res.body.error.param).toBe('max_tokens')
+    })
+
     it('accepts n === 1 and sampling/other unsupported fields without error, ignoring them', async () => {
       const runner = fakeRunner()
       const { app } = appWith(runner)
       const reqPromise = request(app).post('/v1/chat/completions').send({
         sessionId: 's1', projectPath: '/app/workspace/proj', n: 1,
         temperature: 0.7, top_p: 0.9, frequency_penalty: 0.1, presence_penalty: 0.1,
-        max_tokens: 100, max_completion_tokens: 100, seed: 42, user: 'u1', logit_bias: { 123: 1 },
+        seed: 42, user: 'u1', logit_bias: { 123: 1 },
         messages: [{ role: 'user', content: 'hi' }],
       })
       reqPromise.catch(() => {})
@@ -1127,8 +1158,8 @@ describe('POST /v1/chat/completions', () => {
       const { opts } = runner.pending[0]
       // No schema is forced: a schema-less object through --json-schema came back empty or with stringified values.
       expect(opts.jsonSchema).toBeUndefined()
-      expect(opts.systemPrompt).toContain('Be terse.')
-      expect(opts.systemPrompt).toMatch(/single valid JSON object/)
+      expect(opts.systemPrompt).toBe('Be terse.')
+      expect(opts.extraInstruction).toMatch(/single valid JSON object/)
       runner.pending[0].resolve(outcome({ text: '```json\n{"a": 1, "list": [1, 2]}\n```' }))
       const res = await reqPromise
       expect(JSON.parse(res.body.choices[0].message.content)).toEqual({ a: 1, list: [1, 2] })

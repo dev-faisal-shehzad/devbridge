@@ -56,6 +56,7 @@ describe('messagesToChat', () => {
     expect(messagesToChat({ model: 'sonnet', max_tokens: 10, system: [{ type: 'text', text: 'Be terse.' }], messages: [{ role: 'user', content: 'hi' }] }).chat).toEqual({
       model: 'sonnet',
       messages: [{ role: 'system', content: 'Be terse.' }, { role: 'user', content: 'hi' }],
+      max_tokens: 10,
     })
   })
 

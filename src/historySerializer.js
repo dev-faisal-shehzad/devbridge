@@ -1,3 +1,11 @@
+import { MCP_SERVER_NAME } from './mcpBridge.js'
+
+// The model sees a client's tools under their MCP names
+// (mcp__client-tools__<name>), so earlier calls are replayed under those
+// same names: a transcript that calls it "get_weather" next to a tool list
+// that calls it something else reads as two different tools.
+const MCP_PREFIX = `mcp__${MCP_SERVER_NAME}__`
+
 export function extractText(content) {
   if (typeof content === 'string') return content
   if (Array.isArray(content)) {
@@ -22,7 +30,7 @@ function renderMessage(message, images) {
     const text = extractText(content)
     let rendered = text ? `Assistant: ${text}\n` : ''
     for (const tc of toolCalls) {
-      rendered += `Assistant called tool "${tc.function.name}" (call_id: ${tc.id}) with arguments: ${tc.function.arguments}\n`
+      rendered += `Assistant called tool "${MCP_PREFIX}${tc.function.name}" (call_id: ${tc.id}) with arguments: ${tc.function.arguments}\n`
     }
     return `${rendered}\n`
   }

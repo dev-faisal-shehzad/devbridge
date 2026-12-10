@@ -242,6 +242,16 @@ describe('createClaudeCliRunner', () => {
     expect(args.slice(idx + 1)).toContain('Task')
   })
 
+  it('never lets the CLI save a turn to disk as a session transcript, with or without client tools', () => {
+    const fakeCreateMcpBridge = vi.fn(() => ({ mcpConfigPath: '/tmp/fake/mcp-config.json', allowedToolNames: ['mcp__client-tools__get_weather'], cleanup: vi.fn() }))
+    for (const tools of [undefined, [{ type: 'function', function: { name: 'get_weather', parameters: {} } }]]) {
+      const spawnFn = vi.fn(() => fakeChild())
+      const runner = createClaudeCliRunner(spawnFn, { createMcpBridge: fakeCreateMcpBridge })
+      runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', tools })
+      expect(spawnFn.mock.calls[0][1]).toContain('--no-session-persistence')
+    }
+  })
+
   it('replaces Claude Code\'s own system prompt instead of appending to it, and loads none of the host\'s settings', () => {
     const child = fakeChild()
     const spawnFn = vi.fn(() => child)
@@ -255,28 +265,68 @@ describe('createClaudeCliRunner', () => {
     expect(args[idx + 1]).toBe('')
   })
 
-  it('always injects the corrective system prompt, combined with a client-supplied one', () => {
+  it('sends a client-supplied system prompt as is, without the corrective line', () => {
     const child = fakeChild()
     const spawnFn = vi.fn(() => child)
     const runner = createClaudeCliRunner(spawnFn)
     runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', systemPrompt: 'Be terse.' })
     const [, args] = spawnFn.mock.calls[0]
-    const value = args[args.indexOf('--system-prompt') + 1]
-    expect(value).toContain('not as Claude Code')
-    expect(value).toContain('Be terse.')
+    expect(args[args.indexOf('--system-prompt') + 1]).toBe('Be terse.')
+  })
+
+  it('appends an extra instruction after whichever system prompt applies', () => {
+    for (const [systemPrompt, expectedStart] of [['Be terse.', 'Be terse.'], [undefined, 'You are being used as a general-purpose']]) {
+      const spawnFn = vi.fn(() => fakeChild())
+      createClaudeCliRunner(spawnFn).runTurn({ content: 'hi', projectPath: '/app/workspace/proj', systemPrompt, extraInstruction: 'Answer in JSON.' })
+      const value = spawnFn.mock.calls[0][1][spawnFn.mock.calls[0][1].indexOf('--system-prompt') + 1]
+      expect(value.startsWith(expectedStart)).toBe(true)
+      expect(value.endsWith('Answer in JSON.')).toBe(true)
+    }
   })
 
   it('ignores agentMode entirely, even "coding", if a caller passes it directly (guarantee holds at the runner level too)', () => {
     const child = fakeChild()
     const spawnFn = vi.fn(() => child)
     const runner = createClaudeCliRunner(spawnFn)
-    runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', systemPrompt: 'Be terse.', agentMode: 'coding' })
+    runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', agentMode: 'coding' })
     const [, args] = spawnFn.mock.calls[0]
     expect(args).toContain('--disallowedTools')
     expect(args).toContain('Bash')
-    const value = args[args.indexOf('--system-prompt') + 1]
-    expect(value).toContain('not as Claude Code')
-    expect(value).toContain('Be terse.')
+    expect(args[args.indexOf('--tools') + 1]).toBe('')
+    expect(args[args.indexOf('--system-prompt') + 1]).toContain('not as Claude Code')
+  })
+
+  it('names a forced tool by the MCP name the model actually sees', () => {
+    const spawnFn = vi.fn(() => fakeChild())
+    const fakeCreateMcpBridge = vi.fn(() => ({ mcpConfigPath: '/tmp/fake/mcp-config.json', allowedToolNames: ['mcp__client-tools__get_weather'], cleanup: vi.fn() }))
+    const runner = createClaudeCliRunner(spawnFn, { createMcpBridge: fakeCreateMcpBridge })
+    runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', tools: [{ type: 'function', function: { name: 'get_weather', parameters: {} } }], requireToolUse: true, forcedToolName: 'get_weather' })
+    const args = spawnFn.mock.calls[0][1]
+    expect(args[args.indexOf('--system-prompt') + 1]).toContain('"mcp__client-tools__get_weather"')
+  })
+
+  it('passes max output tokens to the CLI process through its environment, and leaves it unset otherwise', () => {
+    const spawnFn = vi.fn(() => fakeChild())
+    const runner = createClaudeCliRunner(spawnFn)
+    runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', maxOutputTokens: 256 })
+    runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj' })
+    expect(spawnFn.mock.calls[0][2].env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe('256')
+    const inherited = process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS
+    expect(spawnFn.mock.calls[1][2].env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe(inherited)
+  })
+
+  it('ends a capped turn at the first max_tokens stop with the text so far, instead of letting the CLI continue it', async () => {
+    const child = fakeChild()
+    const runner = createClaudeCliRunner(vi.fn(() => child))
+    const { promise } = runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj', maxOutputTokens: 5 })
+    const ev = (event) => child.stdout.emit('data', JSON.stringify({ type: 'stream_event', event }) + '\n')
+    ev({ type: 'message_start', message: { model: 'claude-haiku-5-5', usage: { input_tokens: 10, output_tokens: 0 } } })
+    ev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Rivers are' } })
+    ev({ type: 'message_delta', delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: 5 } })
+    const outcome = await promise
+    expect(outcome).toEqual(expect.objectContaining({ text: 'Rivers are', stopReason: 'max_tokens', isError: false, model: 'claude-haiku-5-5' }))
+    expect(outcome.usage).toEqual({ input_tokens: 10, output_tokens: 5 })
+    expect(child.kill).toHaveBeenCalledWith('SIGTERM')
   })
 
   it('injects the corrective system prompt alone when no client systemPrompt is given', () => {
@@ -443,6 +493,16 @@ describe('createClaudeCliRunner', () => {
       errorKind: null,
       apiErrorStatus: null,
     })
+  })
+
+  it('ends the CLI process as soon as its result line arrives, instead of waiting for it to exit on its own', async () => {
+    const child = fakeChild()
+    const runner = createClaudeCliRunner(vi.fn(() => child))
+    const { promise } = runner.runTurn({ content: 'hi', projectPath: '/app/workspace/proj' })
+    expect(child.kill).not.toHaveBeenCalled()
+    child.stdout.emit('data', resultLine())
+    await promise
+    expect(child.kill).toHaveBeenCalledWith('SIGTERM')
   })
 
   it('reports why a failed turn failed: the assistant event\'s error kind and the result line\'s upstream status', async () => {

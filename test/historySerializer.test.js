@@ -50,7 +50,7 @@ describe('serializeHistory', () => {
     ]
     expect(serializeHistory(messages)).toBe(
       'User: weather in paris?\n\n' +
-      'Assistant called tool "get_weather" (call_id: call_1) with arguments: {"location":"Paris"}\n\n' +
+      'Assistant called tool "mcp__client-tools__get_weather" (call_id: call_1) with arguments: {"location":"Paris"}\n\n' +
       'Tool result (call_id: call_1): sunny, 22C'
     )
   })
@@ -62,7 +62,7 @@ describe('serializeHistory', () => {
       tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{}' } }],
     }]
     expect(serializeHistory(messages)).toBe(
-      'Assistant: Let me check.\nAssistant called tool "get_weather" (call_id: call_1) with arguments: {}'
+      'Assistant: Let me check.\nAssistant called tool "mcp__client-tools__get_weather" (call_id: call_1) with arguments: {}'
     )
   })
 

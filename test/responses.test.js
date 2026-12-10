@@ -105,6 +105,7 @@ describe('responsesToChat', () => {
     expect(chat.tool_choice).toEqual({ type: 'function', function: { name: 'get_weather' } })
     expect(chat.response_format).toEqual({ type: 'json_schema', json_schema: { name: 'a', schema } })
     expect(chat.reasoning_effort).toBe('minimal')
+    expect(responsesToChat({ input: 'hi', max_output_tokens: 64 }).chat.max_completion_tokens).toBe(64)
   })
 
   it.each([

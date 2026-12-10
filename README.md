@@ -129,10 +129,11 @@ Framework notes:
 
 **Supported request fields:** `model`, `messages` / `input`, `stream`,
 `tools`, `tool_choice`, `stop`, `response_format` (`json_schema`,
-`json_object`), `reasoning_effort`, image parts.
+`json_object`), `reasoning_effort`, `max_tokens` /
+`max_completion_tokens` / `max_output_tokens`, image parts.
 
-**Accepted and ignored:** `temperature`, `top_p`, `seed`, `max_tokens`,
-penalties, `logit_bias`, `user`, `metadata`, `store`.
+**Accepted and ignored:** `temperature`, `top_p`, `seed`, penalties,
+`logit_bias`, `user`, `metadata`, `store`.
 
 **Rejected (400):** `n > 1`, `logprobs: true`, audio and file content,
 `functions` / `function_call`, built-in tools such as web search,
@@ -177,11 +178,17 @@ through it may not hold against the real API.
 
 - **Chat history is flattened.** The whole conversation is sent to the
   model as one transcript, not as real alternating turns.
-- **No sampling controls.** `temperature`, `seed` and `max_tokens` have no
+- **No sampling controls.** `temperature`, `top_p` and `seed` have no
   effect.
-- **A small residual prompt.** Your system prompt replaces Claude Code's,
-  but the CLI still adds its identity line, environment details and the
-  date (under 700 tokens).
+- **Thinking cannot be switched off.** The model decides when to reason,
+  and that reasoning counts against `max_tokens`: a small cap can return
+  empty text with `finish_reason: "length"`.
+- **A small residual prompt.** Your system prompt replaces Claude Code's
+  and is sent as is, but the CLI still puts a one-line agent identity in
+  front of it and adds environment details and the date (under 700
+  tokens). A request with no system prompt gets a short default one.
+- **No transcripts are kept**, but requests are not private from the
+  model provider: they go to Anthropic under the signed-in account.
 - **No embeddings.**
 - **No reasoning output:** no thinking blocks or reasoning items.
 - **`/v1/responses` is stateless:** send the full conversation each time.
